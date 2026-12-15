@@ -37,14 +37,20 @@ generations:
     cli_version: 5.235.0
     generator_versions:
       fern-cli-generator: 0.69.0
-current_generation: 34a43f63ebf100763e29a75c00463edcf707a061
+  - commit_sha: dbd9a1e7e520b3c5382eabfac22fa1976e94fb25
+    tree_hash: 392d529d1588324afe19b9a7510b3fd9b206685f
+    timestamp: 2026-12-15T21:45:37.201Z
+    cli_version: 5.235.0
+    generator_versions:
+      fern-cli-generator: 0.69.0
+current_generation: dbd9a1e7e520b3c5382eabfac22fa1976e94fb25
 patches:
   - id: patch-09b3b7e8
     content_hash: sha256:b14e0494c37b4354e560dc7296630ba2ec4bd3b80f86b958efcad7d808e47583
     original_commit: 09b3b7e8b858e3d1c72bbf4839f2518bbdd4db9e
     original_message: Preserve bounded schema discovery and Vapi command attribution
     original_author: Chris Garber <chris.garber@vapi.ai>
-    base_generation: 34a43f63ebf100763e29a75c00463edcf707a061
+    base_generation: dbd9a1e7e520b3c5382eabfac22fa1976e94fb25
     files:
       - src/openapi/binding.rs
       - src/openapi/help.rs
@@ -4879,7 +4885,7 @@ patches:
     original_commit: cd345646bbd83a6e36183611de7f6e062cfc21bd
     original_message: Retain headless login, safe refresh and unbranded OAuth callbacks
     original_author: Chris Garber <chris.garber@vapi.ai>
-    base_generation: 34a43f63ebf100763e29a75c00463edcf707a061
+    base_generation: dbd9a1e7e520b3c5382eabfac22fa1976e94fb25
     files:
       - src/auth/keyring_store.rs
       - src/auth/login.rs
@@ -11605,7 +11611,7 @@ patches:
     original_commit: d60532b6af59bdfc2e9879587c0ef6cecf28259d
     original_message: Guard public release settings and ship license files
     original_author: Chris Garber <chris.garber@vapi.ai>
-    base_generation: 34a43f63ebf100763e29a75c00463edcf707a061
+    base_generation: dbd9a1e7e520b3c5382eabfac22fa1976e94fb25
     files:
       - .github/workflows/ci.yml
       - .github/workflows/release.yml
