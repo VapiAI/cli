@@ -43,14 +43,20 @@ generations:
     cli_version: 5.235.0
     generator_versions:
       fern-cli-generator: 0.69.0
-current_generation: dbd9a1e7e520b3c5382eabfac22fa1976e94fb25
+  - commit_sha: e1a7beac610e0bff30323b7744cd57fab4a99009
+    tree_hash: 07e50882944210b31217bd3d8d79c8030c89093b
+    timestamp: 2026-12-15T22:43:29.135Z
+    cli_version: 5.235.0
+    generator_versions:
+      fern-cli-generator: 0.69.0
+current_generation: e1a7beac610e0bff30323b7744cd57fab4a99009
 patches:
   - id: patch-09b3b7e8
     content_hash: sha256:b14e0494c37b4354e560dc7296630ba2ec4bd3b80f86b958efcad7d808e47583
     original_commit: 09b3b7e8b858e3d1c72bbf4839f2518bbdd4db9e
     original_message: Preserve bounded schema discovery and Vapi command attribution
     original_author: Chris Garber <chris.garber@vapi.ai>
-    base_generation: dbd9a1e7e520b3c5382eabfac22fa1976e94fb25
+    base_generation: e1a7beac610e0bff30323b7744cd57fab4a99009
     files:
       - src/openapi/binding.rs
       - src/openapi/help.rs
@@ -4885,7 +4891,7 @@ patches:
     original_commit: d60532b6af59bdfc2e9879587c0ef6cecf28259d
     original_message: Guard public release settings and ship license files
     original_author: Chris Garber <chris.garber@vapi.ai>
-    base_generation: dbd9a1e7e520b3c5382eabfac22fa1976e94fb25
+    base_generation: e1a7beac610e0bff30323b7744cd57fab4a99009
     files:
       - .github/workflows/ci.yml
       - .github/workflows/release.yml
