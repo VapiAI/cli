@@ -143,6 +143,41 @@ pub trait AuthProvider: Send + Sync + std::fmt::Debug {
         self.credential_hints()
     }
 
+    /// Whether more than one source holds a value where only one can be used
+    /// for `endpoint`, so one may be shadowing another: a slot set in two
+    /// places (an env var over a keyring entry), or two schemes with
+    /// different credentials where the first wins. The username and password
+    /// of one credential are two slots, not two sources, and never count.
+    ///
+    /// Defaults to `false`: a provider that cannot tell must not send the
+    /// user looking for a conflict.
+    fn shadows_credentials(&self, _endpoint: &EndpointAuthMetadata) -> bool {
+        false
+    }
+
+    /// The populated sources of the credential [`apply`](Self::apply) sends
+    /// for `endpoint`: the first source that holds a value in each slot, of
+    /// the scheme that wins. What a rejected request actually carried.
+    fn sent_credential_hints(&self, _endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        self.populated_credential_hints()
+    }
+
+    /// [`populated_credential_hints`](Self::populated_credential_hints),
+    /// limited to the schemes `endpoint` could use, so an error never reads
+    /// (or names) a credential the endpoint has no use for.
+    fn populated_credential_hints_for(&self, _endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        self.populated_credential_hints()
+    }
+
+    /// Index into `requirements` of the one [`apply`](Self::apply) sends
+    /// credentials for, when this provider picks between requirements.
+    fn selected_requirement(
+        &self,
+        _requirements: &[std::collections::HashMap<String, Vec<String>>],
+    ) -> Option<usize> {
+        None
+    }
+
     /// The credential slots this provider reads, for `auth status`.
     ///
     /// See [`CredentialSlots`] for the required/alternative split.

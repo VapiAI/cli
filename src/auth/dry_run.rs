@@ -40,7 +40,7 @@ pub(crate) fn dry_run_auth_info(
         &effective.security_requirements,
     ) else {
         if provider.has_credentials_for(effective) {
-            resolved(&mut info, provider, None);
+            resolved(&mut info, provider, effective, None);
         } else {
             missing(&mut info, provider, false);
         }
@@ -51,7 +51,15 @@ pub(crate) fn dry_run_auth_info(
         return info;
     }
 
-    for (declared_req, effective_req) in declared_reqs.iter().zip(effective_reqs) {
+    // Check the requirement the provider would send first (with a profile
+    // active it may prefer a later, stored one), then the rest in spec order.
+    // Selected from the declared requirements: those are what the request
+    // builder hands to `apply`.
+    let pairs: Vec<_> = declared_reqs.iter().zip(effective_reqs).collect();
+    let selected = provider
+        .selected_requirement(declared_reqs)
+        .and_then(|i| pairs.get(i).copied());
+    for (declared_req, effective_req) in selected.into_iter().chain(pairs.iter().copied()) {
         if effective_req.is_empty() {
             if declared_req.is_empty() {
                 info["credentials"] = json!("not_required");
@@ -66,7 +74,12 @@ pub(crate) fn dry_run_auth_info(
             base_url_override: effective.base_url_override.clone(),
         };
         if provider.has_credentials_for(&single) {
-            resolved(&mut info, provider, Some(requirement_label(declared_req)));
+            resolved(
+                &mut info,
+                provider,
+                &single,
+                Some(requirement_label(declared_req)),
+            );
             return info;
         }
     }
@@ -74,12 +87,19 @@ pub(crate) fn dry_run_auth_info(
     info
 }
 
-fn resolved(info: &mut Value, provider: &dyn AuthProvider, satisfied_by: Option<String>) {
+fn resolved(
+    info: &mut Value,
+    provider: &dyn AuthProvider,
+    endpoint: &EndpointAuthMetadata,
+    satisfied_by: Option<String>,
+) {
     info["credentials"] = json!("resolved");
     if let Some(label) = satisfied_by {
         info["satisfied_by"] = json!(label);
     }
-    info["configured_sources"] = json!(dedup_preserve_order(provider.populated_credential_hints()));
+    info["configured_sources"] = json!(dedup_preserve_order(
+        provider.sent_credential_hints(endpoint)
+    ));
 }
 
 fn missing(info: &mut Value, provider: &dyn AuthProvider, requires_auth: bool) {

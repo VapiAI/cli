@@ -551,8 +551,12 @@ mod tests {
     fn a_read_updates_a_changed_account_and_an_absent_entry() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = store_with_profile(dir.path(), "prod");
-        record_read_credential(&mut store, "basic#prod", Some(r#"{"username":"AC1"}"#));
-        assert!(record_read_credential(&mut store, "basic#prod", Some(r#"{"username":"AC2"}"#)));
+        record_read_credential(&mut store, "basic#prod", Some(r#"{"username":"AC1","password":"tok"}"#));
+        assert!(record_read_credential(
+            &mut store,
+            "basic#prod",
+            Some(r#"{"username":"AC2","password":"tok"}"#)
+        ));
         assert_eq!(
             store.credential_record("prod").unwrap().schemes["basic"].account.as_deref(),
             Some("AC2")

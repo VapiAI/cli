@@ -10,7 +10,11 @@ use std::collections::HashMap;
 use crate::auth::{AuthCredentialSource, AuthStrategy, DynAuthProvider, SchemeBinding};
 use crate::error::CliError;
 use crate::formatter;
-use crate::openapi::discovery::{GlobalParameter, JsonSchema, RestDescription, RestMethod, RestResource};
+use crate::openapi::commands::{description_group_help, own_tag_description, spec_group_help};
+use crate::openapi::discovery::{
+    GlobalParameter, GroupHelp, JsonSchema, JsonSchemaProperty, RestDescription, RestMethod,
+    RestResource,
+};
 use crate::openapi::executor;
 
 /// Split a slash-delimited prefix string into its path components, dropping
@@ -186,6 +190,135 @@ fn apply_server_var_substitutions(
     for res in doc.resources.values_mut() {
         walk(res, subs);
     }
+}
+
+/// Run `resolver` over every server URL in the doc (top-level and
+/// per-method), replacing the ones it rewrites.
+fn apply_server_url_resolver(
+    doc: &mut crate::openapi::discovery::RestDescription,
+    vars: &HashMap<String, String>,
+    resolver: &ServerUrlResolver,
+) -> Result<(), CliError> {
+    let resolve = |url: &mut String| -> Result<(), CliError> {
+        match resolver(&ServerUrl { url: url.as_str(), vars }) {
+            Ok(Some(resolved)) => *url = resolved,
+            Ok(None) => {}
+            Err(message) => return Err(CliError::Validation(message)),
+        }
+        Ok(())
+    };
+    fn walk(
+        res: &mut crate::openapi::discovery::RestResource,
+        resolve: &dyn Fn(&mut String) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        for method in res.methods.values_mut() {
+            resolve(&mut method.root_url)?;
+            for server in &mut method.servers {
+                resolve(&mut server.url)?;
+            }
+        }
+        for sub in res.resources.values_mut() {
+            walk(sub, resolve)?;
+        }
+        Ok(())
+    }
+    resolve(&mut doc.root_url)?;
+    for server in &mut doc.servers {
+        resolve(&mut server.url)?;
+    }
+    for res in doc.resources.values_mut() {
+        walk(res, &resolve)?;
+    }
+    Ok(())
+}
+
+/// Every URL template in the doc: the top-level root URL and servers, plus
+/// each method's own root URL and servers.
+fn collect_url_templates(doc: &crate::openapi::discovery::RestDescription) -> Vec<String> {
+    fn walk(res: &crate::openapi::discovery::RestResource, out: &mut Vec<String>) {
+        for method in res.methods.values() {
+            out.push(method.root_url.clone());
+            out.extend(method.servers.iter().map(|s| s.url.clone()));
+        }
+        for sub in res.resources.values() {
+            walk(sub, out);
+        }
+    }
+    let mut out = vec![doc.root_url.clone()];
+    out.extend(doc.servers.iter().map(|s| s.url.clone()));
+    for res in doc.resources.values() {
+        walk(res, &mut out);
+    }
+    out
+}
+
+/// Names of the `{placeholders}` in the host part of a URL template.
+fn host_placeholders(template: &str) -> Vec<String> {
+    let Some(start) = template.find("://").map(|i| i + 3) else {
+        return Vec::new();
+    };
+    let rest = &template[start..];
+    let host = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let mut names = Vec::new();
+    let mut tail = host;
+    while let Some(open) = tail.find('{') {
+        let Some(close) = tail[open..].find('}') else { break };
+        names.push(tail[open + 1..open + close].to_string());
+        tail = &tail[open + close + 1..];
+    }
+    names
+}
+
+/// A value for a host placeholder: host-name characters, optionally followed
+/// by a `:port` (`127.0.0.1:8080`). Nothing that could end the host part.
+fn is_host_value(value: &str) -> bool {
+    let host = match value.rsplit_once(':') {
+        Some((host, port)) => {
+            if port.is_empty() || port.len() > 5 || !port.chars().all(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            host
+        }
+        None => value,
+    };
+    !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+}
+
+/// Reject server-variable values that could send the request, and its
+/// credentials, somewhere other than the server the spec describes: values
+/// outside a declared `enum`, and host-part values that aren't plain
+/// host-name characters (`/ ? # @ :` and the like would change the host).
+fn validate_server_var_values(
+    templates: &[String],
+    subs: &HashMap<String, String>,
+    spec_vars: &[crate::openapi::discovery::ServerVariable],
+) -> Result<(), CliError> {
+    let in_host: std::collections::HashSet<String> =
+        templates.iter().flat_map(|t| host_placeholders(t)).collect();
+    let mut names: Vec<&String> = subs.keys().collect();
+    names.sort();
+    for name in names {
+        let value = &subs[name];
+        if let Some(var) = spec_vars.iter().find(|v| &v.name == name) {
+            if !var.enum_values.is_empty() && !var.enum_values.contains(value) {
+                return Err(CliError::Validation(format!(
+                    "invalid value {value:?} for server variable `{name}`; expected one of: {}",
+                    var.enum_values.join(", ")
+                )));
+            }
+        }
+        let valid = if in_host.contains(name) {
+            is_host_value(value)
+        } else {
+            !value.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\'))
+        };
+        if !valid {
+            return Err(CliError::Validation(format!(
+                "invalid value {value:?} for server variable `{name}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Collect every server variable declared in the spec's `servers:` blocks
@@ -398,17 +531,124 @@ fn merge_schemas(
     acc: &mut HashMap<String, JsonSchema>,
     incoming: HashMap<String, JsonSchema>,
 ) -> Result<(), CliError> {
-    // Multi-spec setups like BigCommerce's Management API share common schema
-    // names (`ErrorResponse`, `Pagination`, `Meta`) across many specs that are
-    // authored from the same template — collisions are the norm, not a bug.
-    // First write wins; schemas are only used for best-effort request-body
-    // validation, so a worst-case mismatch surfaces as a client-side
-    // validation warning, not silent corruption. A future structural-equality
-    // check could promote real differences back to an error.
+    // `build_doc` runs [`rename_colliding_schemas`] on each spec first, so a
+    // key collision only reaches here when a caller merges raw maps. First
+    // write wins rather than erroring: multi-spec setups like BigCommerce's
+    // routinely share names such as `ErrorResponse`.
     for (key, schema) in incoming {
         acc.entry(key).or_insert(schema);
     }
     Ok(())
+}
+
+/// Rename the schemas of `spec_doc` whose names are already taken in `acc`,
+/// rewriting every reference inside `spec_doc` to match, so each operation
+/// keeps resolving to its own spec's schemas once the maps are merged.
+///
+/// Specs are parsed independently, so two specs can each own a
+/// `CreatePhoneNumber_request` (synthetic names derive from the operationId)
+/// or a `Service` component with different shapes. Merging those by name
+/// made the later spec's operations validate against, and document, the
+/// earlier spec's body.
+///
+/// A renamed schema becomes `<prefix>/<name>` (`<name>#2`, `#3`, ... when
+/// the spec has no prefix or that name is taken too).
+fn rename_colliding_schemas(
+    acc: &HashMap<String, JsonSchema>,
+    spec_doc: &mut RestDescription,
+    prefix_path: &[String],
+) {
+    let mut colliding: Vec<String> = spec_doc
+        .schemas
+        .keys()
+        .filter(|name| acc.contains_key(*name))
+        .cloned()
+        .collect();
+    if colliding.is_empty() {
+        return;
+    }
+    colliding.sort();
+
+    let scope = prefix_path.join("/");
+    let mut taken: std::collections::HashSet<String> =
+        acc.keys().chain(spec_doc.schemas.keys()).cloned().collect();
+    let mut renames: HashMap<String, String> = HashMap::new();
+    for name in colliding {
+        let base = if scope.is_empty() {
+            name.clone()
+        } else {
+            format!("{scope}/{name}")
+        };
+        let mut candidate = base.clone();
+        let mut n = 2;
+        while taken.contains(&candidate) {
+            candidate = format!("{base}#{n}");
+            n += 1;
+        }
+        taken.insert(candidate.clone());
+        renames.insert(name, candidate);
+    }
+
+    spec_doc.schemas = std::mem::take(&mut spec_doc.schemas)
+        .into_iter()
+        .map(|(name, mut schema)| {
+            rename_schema_refs(&mut schema, &renames);
+            (renames.get(&name).cloned().unwrap_or(name), schema)
+        })
+        .collect();
+    for resource in spec_doc.resources.values_mut() {
+        rename_resource_schema_refs(resource, &renames);
+    }
+}
+
+fn rename_ref(schema_ref: &mut Option<String>, renames: &HashMap<String, String>) {
+    if let Some(new_name) = schema_ref.as_ref().and_then(|name| renames.get(name)) {
+        *schema_ref = Some(new_name.clone());
+    }
+}
+
+fn rename_resource_schema_refs(resource: &mut RestResource, renames: &HashMap<String, String>) {
+    for method in resource.methods.values_mut() {
+        for schema_ref in [method.request.as_mut(), method.response.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            rename_ref(&mut schema_ref.schema_ref, renames);
+        }
+    }
+    for child in resource.resources.values_mut() {
+        rename_resource_schema_refs(child, renames);
+    }
+}
+
+fn rename_schema_refs(schema: &mut JsonSchema, renames: &HashMap<String, String>) {
+    rename_ref(&mut schema.schema_ref, renames);
+    let nested = schema
+        .properties
+        .values_mut()
+        .chain(schema.items.as_deref_mut())
+        .chain(schema.one_of.iter_mut())
+        .chain(schema.any_of.iter_mut())
+        .chain(schema.all_of.iter_mut())
+        .chain(schema.additional_properties.as_deref_mut());
+    for prop in nested {
+        rename_property_refs(prop, renames);
+    }
+}
+
+fn rename_property_refs(prop: &mut JsonSchemaProperty, renames: &HashMap<String, String>) {
+    rename_ref(&mut prop.schema_ref, renames);
+    let nested = prop
+        .properties
+        .values_mut()
+        .chain(prop.items.as_deref_mut())
+        .chain(prop.one_of.iter_mut())
+        .chain(prop.any_of.iter_mut())
+        .chain(prop.all_of.iter_mut())
+        .chain(prop.additional_properties.as_deref_mut());
+    for child in nested {
+        rename_property_refs(child, renames);
+    }
 }
 
 /// Merge security-scheme declarations from another spec into the accumulator.
@@ -472,6 +712,81 @@ fn merge_group_operation_counts(
     for (group, count) in incoming {
         *acc.entry(group).or_default() += count;
     }
+}
+
+/// `--help` text for the groups a spec mounted under `prefix` adds: the
+/// namespace node itself and each of the spec's top-level groups below it,
+/// resolved from that spec's own metadata. The namespace takes the group
+/// hoisted onto it (or a tag named after it), else the spec's
+/// `info.description`.
+fn namespaced_group_help(
+    spec_doc: &RestDescription,
+    prefix: &[String],
+) -> Vec<(Vec<String>, GroupHelp)> {
+    let Some(leaf) = prefix.last() else {
+        return Vec::new();
+    };
+    let mut help = Vec::new();
+    if let Some(namespace_help) = spec_group_help(spec_doc, leaf)
+        .or_else(|| description_group_help(spec_doc.description.as_deref()))
+    {
+        help.push((prefix.to_vec(), namespace_help));
+    }
+    for name in spec_doc.resources.keys().filter(|name| *name != leaf) {
+        if let Some(group_help) = spec_group_help(spec_doc, name) {
+            let mut path = prefix.to_vec();
+            path.push(name.clone());
+            help.push((path, group_help));
+        }
+    }
+    help
+}
+
+/// `--help` text for the groups nested below a spec's top-level groups, keyed
+/// by command path under `prefix`. A nested group takes the description of
+/// the root tag named after it; `x-fern-groups` entries keep resolving
+/// through the pooled metadata, which they outrank.
+fn nested_group_help(
+    spec_doc: &RestDescription,
+    prefix: &[String],
+) -> Vec<(Vec<String>, GroupHelp)> {
+    fn walk(
+        doc: &RestDescription,
+        path: &mut Vec<String>,
+        resources: &HashMap<String, RestResource>,
+        out: &mut Vec<(Vec<String>, GroupHelp)>,
+    ) {
+        for (name, resource) in resources {
+            path.push(name.clone());
+            let configured = doc
+                .groups
+                .get(name)
+                .is_some_and(|info| info.summary.is_some() || info.description.is_some());
+            if !configured {
+                if let Some(help) = description_group_help(own_tag_description(doc, name)) {
+                    out.push((path.clone(), help));
+                }
+            }
+            walk(doc, path, &resource.resources, out);
+            path.pop();
+        }
+    }
+    let mut out = Vec::new();
+    for (name, resource) in &spec_doc.resources {
+        let mut path = prefix.to_vec();
+        path.push(name.clone());
+        walk(spec_doc, &mut path, &resource.resources, &mut out);
+    }
+    out
+}
+
+fn clear_root_group_metadata(doc: &mut RestDescription) {
+    doc.tag_descriptions.clear();
+    doc.group_tag_names.clear();
+    doc.group_tag_operation_counts.clear();
+    doc.group_operation_counts.clear();
+    doc.tag_group_names.clear();
+    doc.tag_description_order.clear();
 }
 
 fn merge_tag_description_order(acc: &mut Vec<String>, incoming: Vec<String>) {
@@ -681,6 +996,85 @@ fn global_header_flag_collides_with_builtin(kebab: &str) -> bool {
 /// Only descendant (subcommand) args are inspected; the root's own global
 /// flags (`--format`, `--dry-run`, …) are screened separately by
 /// [`global_header_flag_collides_with_builtin`].
+/// Give every subcommand of `cmd` that declares `--<long>` itself the
+/// `stand_in` arg, so the global arg with the same id isn't propagated there.
+pub(crate) fn shadow_global_where_long_is_taken(
+    cmd: clap::Command,
+    stand_in: &clap::Arg,
+    long: &str,
+) -> clap::Command {
+    let names: Vec<String> = cmd
+        .get_subcommands()
+        .map(|sub| sub.get_name().to_string())
+        .collect();
+    let mut cmd = cmd;
+    for name in names {
+        cmd = cmd.mut_subcommand(name, |sub| {
+            // An arg with the global's own id already stops clap propagating it.
+            if sub.get_arguments().any(|a| a.get_id() == stand_in.get_id()) {
+                sub
+            } else if sub.get_arguments().any(|a| a.get_long() == Some(long)) {
+                // Any long name the command doesn't use: without one clap
+                // would treat the stand-in as a positional argument.
+                let mut alias = format!("{long}-server-variable");
+                let mut n = 1;
+                while sub.get_arguments().any(|a| a.get_long() == Some(alias.as_str())) {
+                    n += 1;
+                    alias = format!("{long}-server-variable-{n}");
+                }
+                sub.arg(stand_in.clone().long(alias))
+            } else {
+                shadow_global_where_long_is_taken(sub, stand_in, long)
+            }
+        });
+    }
+    cmd
+}
+
+/// Arg id of a generator- or root-registered server variable, distinct from
+/// the id an operation parameter with the same flag name may use.
+fn server_var_arg_id(name: &str) -> String {
+    format!("{name}@server-var")
+}
+
+/// The value of server variable `name` and where it came from, read at every
+/// level of the matched command path (a stand-in from
+/// [`shadow_global_where_long_is_taken`] only exists on its own command), a
+/// command-line value winning over an env var or default. The variable's own
+/// arg id keeps an operation parameter or a built-in flag with the same name
+/// from being taken for it.
+fn server_var_from_matches(
+    matches: &clap::ArgMatches,
+    name: &str,
+) -> Option<(String, Option<clap::parser::ValueSource>)> {
+    arg_from_matches(matches, &server_var_arg_id(name))
+}
+
+/// The value of arg `id` at any level of the matched path, a command-line
+/// value winning over an env var or default.
+fn arg_from_matches(
+    matches: &clap::ArgMatches,
+    id: &str,
+) -> Option<(String, Option<clap::parser::ValueSource>)> {
+    let mut found: Option<(String, Option<clap::parser::ValueSource>)> = None;
+    let mut level = Some(matches);
+    while let Some(m) = level {
+        // `try_get_one` errors for an id this level doesn't register, where
+        // `get_one` / `value_source` would panic.
+        if let Ok(Some(value)) = m.try_get_one::<String>(id) {
+            let source = m.value_source(id);
+            if source == Some(clap::parser::ValueSource::CommandLine) {
+                return Some((value.clone(), source));
+            }
+            if found.is_none() {
+                found = Some((value.clone(), source));
+            }
+        }
+        level = m.subcommand().map(|(_, sub)| sub);
+    }
+    found
+}
+
 fn global_header_long_collides_with_param(cli: &clap::Command, long: &str) -> bool {
     cli.get_subcommands().any(|sub| command_declares_long(sub, long))
 }
@@ -779,8 +1173,10 @@ pub(crate) fn resolve_global_header_value(
     h: &crate::openapi::discovery::GlobalHeader,
 ) -> Option<String> {
     match matched_args.try_get_one::<String>(&global_header_arg_id(h)) {
-        Ok(resolved) => normalize_global_value(resolved.map(String::as_str)),
-        Err(_) => resolve_unregistered_global(h.env.as_deref(), h.default.as_deref()),
+        Ok(Some(resolved)) => normalize_global_value(Some(resolved.as_str())),
+        // Release builds of clap return `Ok(None)` for an unknown id instead
+        // of `Err`, so both mean "fall back to env / default".
+        Ok(None) | Err(_) => resolve_unregistered_global(h.env.as_deref(), h.default.as_deref()),
     }
 }
 
@@ -1063,6 +1459,23 @@ pub(crate) struct SpecEntry {
 }
 
 impl SpecEntry {
+    /// The spec's `info.description`, read without lowering the spec. Only
+    /// JSON specs are read; see [`Self::listable_from_prefix`].
+    fn info_description(&self) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct Spec {
+            info: Option<Info>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Info {
+            description: Option<String>,
+        }
+        serde_json::from_str::<Spec>(&self.yaml)
+            .ok()?
+            .info?
+            .description
+    }
+
     /// Whether this spec's top-level group can be listed from its prefix
     /// alone: a JSON spec with no overlays or overrides that has no tag, SDK
     /// group or path's first segment the group's metadata could be looked up
@@ -1098,7 +1511,7 @@ impl SpecEntry {
 /// from a CLI flag (`--<name>`), an env var, or a built-in default — first
 /// match wins.
 #[derive(Clone)]
-pub(crate) struct ServerVar {
+pub struct ServerVar {
     /// OpenAPI variable name as it appears in the URL template (`store_hash`).
     name: String,
     /// Env var consulted when the flag isn't passed (e.g. `BIGCOMMERCE_STORE_HASH`).
@@ -1109,6 +1522,33 @@ pub(crate) struct ServerVar {
     /// One-line `--help` string.
     description: Option<String>,
 }
+
+impl ServerVar {
+    pub(crate) fn new(name: &str, env_var: Option<&str>, description: Option<&str>) -> Self {
+        Self {
+            name: name.to_string(),
+            env_var: env_var.map(str::to_string),
+            default: None,
+            description: description.map(str::to_string),
+        }
+    }
+}
+
+/// One server URL handed to a [`ServerUrlResolver`].
+pub struct ServerUrl<'a> {
+    /// The URL after `{variable}` substitution.
+    pub url: &'a str,
+    /// Server-variable values the caller set with a flag, an environment
+    /// variable or the selected profile. Spec defaults are not included.
+    pub vars: &'a HashMap<String, String>,
+}
+
+/// Checks or rewrites every server URL before a request is built, so values
+/// an `enum` can't constrain (cross-variable rules, host layouts) are still
+/// validated before credentials are sent. Return `Ok(None)` to keep the URL,
+/// `Ok(Some(url))` to replace it, or `Err(message)` to fail the command.
+pub type ServerUrlResolver =
+    std::sync::Arc<dyn Fn(&ServerUrl<'_>) -> Result<Option<String>, String> + Send + Sync>;
 
 /// Builder for a schema-driven CLI application (OpenAPI).
 pub struct CliApp {
@@ -1143,6 +1583,9 @@ pub struct CliApp {
     /// (e.g. `tokio-tungstenite`).
     pub(crate) extra_root_certs_pem: Vec<Vec<u8>>,
     pub(crate) server_vars: Vec<ServerVar>,
+    /// Set via [`CliApp::server_url_resolver`](crate::app::CliApp::server_url_resolver)
+    /// on the root app; runs after server-variable substitution.
+    pub(crate) server_url_resolver: Option<ServerUrlResolver>,
     /// Generator-supplied environment-variable overrides for spec-root
     /// idempotency headers (parsed from `x-fern-idempotency-headers`).
     /// Keyed by the entry's `name` (preferred) or `header` value;
@@ -1160,6 +1603,11 @@ pub struct CliApp {
     /// selection is a build-time decision baked into the generated SDK
     /// (`packages/cli/api-importers/openapi/openapi-ir-parser/src/openapi/v3/generateIr.ts:117-143`).
     pub(crate) audiences: Vec<String>,
+    /// How operations become `<group> <method>` commands. See
+    /// [`Self::command_naming`].
+    command_naming: crate::openapi::CommandNaming,
+    /// Which responses print as lists. See [`Self::list_responses`].
+    list_responses: crate::openapi::ListResponses,
     /// Global parameters registered via [`global_parameter`](Self::global_parameter).
     /// These are merged with (and take precedence over) parameters parsed
     /// from the spec's `x-fern-global-parameters` extension, letting the
@@ -1182,9 +1630,33 @@ impl CliApp {
             extra_root_certs: Vec::new(),
             extra_root_certs_pem: Vec::new(),
             server_vars: Vec::new(),
+            server_url_resolver: None,
             idempotency_header_envs: HashMap::new(),
             audiences: Vec::new(),
             builder_global_parameters: Vec::new(),
+            command_naming: crate::openapi::CommandNaming::Default,
+            list_responses: crate::openapi::ListResponses::Detect,
+        }
+    }
+
+    /// Choose how operations without `x-fern-sdk-group-name` become
+    /// commands. See [`CommandNaming`](crate::openapi::CommandNaming).
+    pub fn command_naming(mut self, naming: crate::openapi::CommandNaming) -> Self {
+        self.command_naming = naming;
+        self
+    }
+
+    /// Choose which responses table, CSV and JSONL output read as a list
+    /// of rows. See [`ListResponses`](crate::openapi::ListResponses).
+    pub fn list_responses(mut self, list_responses: crate::openapi::ListResponses) -> Self {
+        self.list_responses = list_responses;
+        self
+    }
+
+    fn spec_options(&self) -> crate::openapi::SpecOptions {
+        crate::openapi::SpecOptions {
+            naming: self.command_naming,
+            list_responses: self.list_responses,
         }
     }
 
@@ -1535,8 +2007,7 @@ impl CliApp {
     /// skipped. Their `about` comes from the parsed specs' metadata, exactly
     /// as it would in a full build.
     pub(crate) fn completion_placeholders(&self) -> Vec<String> {
-        let top_level = crate::completions::completion_focus().is_some_and(|f| f.word.is_none());
-        if !top_level || !self.audiences.is_empty() {
+        if !self.listing_top_level_for_completion() {
             return Vec::new();
         }
         let mut names: Vec<String> = self
@@ -1550,6 +2021,13 @@ impl CliApp {
         names
     }
 
+    /// Whether this build lists the top-level commands for a TAB completion,
+    /// skipping the specs [`Self::completion_placeholders`] stands in for.
+    fn listing_top_level_for_completion(&self) -> bool {
+        self.audiences.is_empty()
+            && crate::completions::completion_focus().is_some_and(|f| f.word.is_none())
+    }
+
     pub(crate) fn build_doc(&self) -> Result<RestDescription, CliError> {
         if self.specs.is_empty() {
             return Err(CliError::Discovery(
@@ -1558,8 +2036,24 @@ impl CliApp {
         }
 
         let mut merged: Option<RestDescription> = None;
+        let mut scoped_group_help: HashMap<Vec<String>, GroupHelp> = HashMap::new();
+        let to_build = self.specs_to_build();
+        let listing_top_level = self.listing_top_level_for_completion();
 
-        for entry in self.specs_to_build() {
+        for entry in &self.specs {
+            if !to_build.iter().any(|built| std::ptr::eq(*built, entry)) {
+                // A spec skipped while listing top-level commands on TAB still
+                // describes its namespace, as it would in a full build.
+                if listing_top_level && entry.listable_from_prefix() {
+                    if let Some(help) = description_group_help(entry.info_description().as_deref())
+                    {
+                        scoped_group_help
+                            .entry(entry.prefix_path.clone())
+                            .or_insert(help);
+                    }
+                }
+                continue;
+            }
             // 1. Apply overlays (RFC 7396 style) first.
             let effective_yaml = crate::openapi::overlay::apply_overlays_to_spec(
                 &entry.yaml,
@@ -1568,7 +2062,7 @@ impl CliApp {
 
             // 2. Apply Fern-style overrides (deep-merge) on top.
             let spec_doc = if entry.overrides.is_empty() {
-                crate::openapi::load_openapi_spec(&effective_yaml, &self.name)?
+                crate::openapi::load_openapi_spec_with_options(&effective_yaml, &self.name, self.spec_options())?
             } else {
                 let mut value: serde_yaml::Value = serde_yaml::from_str(&effective_yaml)
                     .map_err(|e| CliError::Discovery(
@@ -1581,9 +2075,24 @@ impl CliApp {
                         ))?;
                     value = crate::openapi::deep_merge_yaml(value, override_value);
                 }
-                crate::openapi::load_openapi_spec_from_value(value, &self.name)?
+                crate::openapi::load_openapi_spec_from_value_with_options(value, &self.name, self.spec_options())?
             };
+            let mut spec_doc = spec_doc;
+            for (path, help) in nested_group_help(&spec_doc, &entry.prefix_path) {
+                scoped_group_help.entry(path).or_insert(help);
+            }
+            if !entry.prefix_path.is_empty() {
+                for (path, help) in namespaced_group_help(&spec_doc, &entry.prefix_path) {
+                    scoped_group_help.entry(path).or_insert(help);
+                }
+                // The pooled tag metadata describes root-level groups; a
+                // namespaced spec's groups are not at the root.
+                clear_root_group_metadata(&mut spec_doc);
+            }
 
+            if let Some(acc) = &merged {
+                rename_colliding_schemas(&acc.schemas, &mut spec_doc, &entry.prefix_path);
+            }
             match merged {
                 None => {
                     let mut base = spec_doc;
@@ -1621,6 +2130,7 @@ impl CliApp {
 
         // Only a focused completion build can skip every spec.
         let mut doc = merged.unwrap_or_default();
+        doc.scoped_group_help = scoped_group_help;
         if let Some(ref t) = self.title_override {
             doc.title = Some(t.clone());
         }
@@ -1953,8 +2463,7 @@ impl CliApp {
                     format!("Value for the {{{}}} URL template variable", var.name)
                 });
             let mut arg = clap::Arg::new(var.name.clone())
-                .long(kebab)
-                .global(true)
+                .long(kebab.clone())
                 .value_name(var.name.to_uppercase())
                 .help(help_text);
             if let Some(env) = &var.env_var {
@@ -1963,7 +2472,20 @@ impl CliApp {
             if let Some(default) = &var.default {
                 arg = arg.default_value(default.clone());
             }
-            cli = cli.arg(arg);
+            // Its own arg id, so an operation parameter with the same name
+            // is never read as this variable. Commands that declare the same
+            // long name themselves get a hidden stand-in with this id instead,
+            // which stops clap propagating the global there (two args with one
+            // long name make clap reject the whole tree). There the
+            // operation's parameter wins, and the variable still comes from
+            // its env var or the profile.
+            let id = server_var_arg_id(&var.name);
+            let mut stand_in = clap::Arg::new(id.clone()).hide(true);
+            if let Some(env) = &var.env_var {
+                stand_in = stand_in.env(env.clone());
+            }
+            cli = shadow_global_where_long_is_taken(cli, &stand_in, &kebab)
+                .arg(arg.id(id).global(true));
         }
 
         // Server-variable flags declared in the spec itself
@@ -1987,6 +2509,11 @@ impl CliApp {
                     .iter()
                     .map(|v| crate::text::to_kebab_flag(&v.name)),
             )
+            // A global header or parameter with the same flag keeps it, as
+            // when an operation parameter used to drop the variable's flag
+            // everywhere.
+            .chain(doc.global_headers.iter().map(global_header_flag_name))
+            .chain(doc.global_parameters.iter().map(global_parameter_flag_name))
             .collect();
         for var in collect_spec_server_variables(doc) {
             if generator_server_vars.contains(var.name.as_str()) {
@@ -2009,22 +2536,12 @@ impl CliApp {
                 );
                 continue;
             }
-            // Same clap constraint the global-header loop handles below: a
-            // `global(true)` long name that a per-operation parameter also
-            // uses is fatal. The per-op parameter wins; the variable falls
-            // back to its declared default.
-            if global_header_long_collides_with_param(&cli, &kebab) {
-                tracing::warn!(
-                    variable = %var.name,
-                    flag = %kebab,
-                    "Server variable flag collides with a per-operation parameter; \
-                     skipping — the variable resolves to its declared default"
-                );
-                continue;
-            }
             let screaming = crate::text::to_screaming_snake(&var.name);
-            let mut arg = clap::Arg::new(var.name.clone())
-                .long(kebab)
+            // The same distinct id as a root-registered variable: a flag skipped
+            // for a collision (e.g. `format` vs the built-in `--format`) must
+            // not be read back through the other arg's id.
+            let mut arg = clap::Arg::new(server_var_arg_id(&var.name))
+                .long(kebab.clone())
                 .global(true)
                 .value_name(screaming.clone())
                 .help(var.description.clone().unwrap_or_else(|| {
@@ -2048,12 +2565,12 @@ impl CliApp {
             // rung is not registered at all: env could never win, and clap
             // would otherwise reject the invocation on an exported value
             // outside the enum before the profile's value is ever consulted.
+            let id = server_var_arg_id(&var.name);
+            let mut stand_in = clap::Arg::new(id).hide(true);
             if crate::profiles::server_variable(&var.name).is_none() {
-                arg = arg.env(format!(
-                    "{}_{}",
-                    crate::text::env_var_prefix(&self.name),
-                    screaming
-                ));
+                let env = format!("{}_{}", crate::text::env_var_prefix(&self.name), screaming);
+                arg = arg.env(env.clone());
+                stand_in = stand_in.env(env);
             }
             if let Some(default) = &var.default {
                 arg = arg.default_value(default.clone());
@@ -2063,7 +2580,11 @@ impl CliApp {
                     var.enum_values.clone(),
                 ));
             }
-            cli = cli.arg(arg);
+            // As for a generator-registered variable: an operation that
+            // declares the same long name keeps its own parameter and gets a
+            // hidden stand-in, so the flag stays global on every other
+            // command and `--help`, completion and parsing agree.
+            cli = shadow_global_where_long_is_taken(cli, &stand_in, &kebab).arg(arg);
         }
 
         // SDK-variable flags (`x-fern-sdk-variables`).
@@ -2329,7 +2850,26 @@ impl CliApp {
     /// declares `servers[].variables` / `x-fern-default-url`. Callers use
     /// it to skip cloning the doc when there is nothing to resolve.
     pub(crate) fn needs_server_var_resolution(&self, doc: &RestDescription) -> bool {
-        !self.server_vars.is_empty() || spec_declares_server_urls_to_resolve(doc)
+        !self.server_vars.is_empty()
+            || self.server_url_resolver.is_some()
+            || spec_declares_server_urls_to_resolve(doc)
+    }
+
+    /// Server variables and the URL resolver declared on the root app.
+    /// A variable this binding already registered keeps its own settings.
+    pub(crate) fn set_root_server_routing(
+        &mut self,
+        vars: &[ServerVar],
+        resolver: Option<ServerUrlResolver>,
+    ) {
+        for var in vars {
+            if !self.server_vars.iter().any(|v| v.name == var.name) {
+                self.server_vars.push(var.clone());
+            }
+        }
+        if resolver.is_some() {
+            self.server_url_resolver = resolver;
+        }
     }
 
     /// Names of the generator-registered server variables. Unioned with the
@@ -2342,8 +2882,8 @@ impl CliApp {
         &self,
         doc: &mut RestDescription,
         matches: &clap::ArgMatches,
-    ) {
-        self.apply_server_vars_for(doc, matches, None);
+    ) -> Result<(), CliError> {
+        self.apply_server_vars_for(doc, matches, None)
     }
 
     /// [`apply_server_vars`](Self::apply_server_vars) with the profile rung
@@ -2354,12 +2894,16 @@ impl CliApp {
         doc: &mut RestDescription,
         matches: &clap::ArgMatches,
         profile: Option<&crate::profiles::ResolvedProfile>,
-    ) {
-        let (subs, caller_pinned_any) = self.resolve_server_var_subs(doc, matches, profile);
-        if !caller_pinned_any {
+    ) -> Result<(), CliError> {
+        let (subs, pinned) = self.resolve_server_var_subs(doc, matches, profile)?;
+        if pinned.is_empty() {
             apply_default_server_urls(doc);
         }
         apply_server_var_substitutions(doc, &subs);
+        if let Some(resolver) = &self.server_url_resolver {
+            apply_server_url_resolver(doc, &pinned, resolver)?;
+        }
+        Ok(())
     }
 
     /// Fill `{name}` server-variable placeholders in a caller-supplied base
@@ -2372,23 +2916,30 @@ impl CliApp {
         doc: &RestDescription,
         matches: &clap::ArgMatches,
         profile: Option<&crate::profiles::ResolvedProfile>,
-    ) -> Option<String> {
-        let url = url?;
+    ) -> Result<Option<String>, CliError> {
+        let Some(url) = url else {
+            return Ok(None);
+        };
         if !url.contains('{') {
-            return Some(url);
+            return Ok(Some(url));
         }
-        let (subs, _) = self.resolve_server_var_subs(doc, matches, profile);
-        Some(substitute_url_vars(&url, &subs))
+        let (subs, pinned) = self.resolve_server_var_subs(doc, matches, profile)?;
+        validate_server_var_values(
+            std::slice::from_ref(&url),
+            &pinned,
+            &collect_spec_server_variables(doc),
+        )?;
+        Ok(Some(substitute_url_vars(&url, &subs)))
     }
 
     /// Server-variable values (command line > profile > env var > spec
-    /// default), plus whether the caller or a profile pinned any of them.
+    /// default), plus the subset the caller or a profile pinned.
     fn resolve_server_var_subs(
         &self,
         doc: &RestDescription,
         matches: &clap::ArgMatches,
         profile: Option<&crate::profiles::ResolvedProfile>,
-    ) -> (std::collections::HashMap<String, String>, bool) {
+    ) -> Result<(HashMap<String, String>, HashMap<String, String>), CliError> {
         let profile_var = |name: &str| match profile {
             Some(p) => p.server_variables.get(name).cloned(),
             None => crate::profiles::server_variable(name),
@@ -2401,7 +2952,7 @@ impl CliApp {
             .chain(spec_vars.iter().map(|v| &v.name));
 
         let mut subs = std::collections::HashMap::new();
-        let mut caller_pinned_any = false;
+        let mut pinned = std::collections::HashMap::new();
         for name in names {
             if subs.contains_key(name) {
                 continue;
@@ -2409,7 +2960,8 @@ impl CliApp {
             // `try_get_one` rather than `get_one`: a variable whose flag was
             // skipped (built-in collision) is not a registered arg id, and
             // `get_one` panics on unknown ids.
-            let clap_value = matches.try_get_one::<String>(name).ok().flatten();
+            let resolved = server_var_from_matches(matches, name);
+            let clap_value = resolved.as_ref().map(|(value, _)| value);
             // Ladder: command line > selected profile > env var > spec
             // default. The first three all count as "pinned": without that,
             // `apply_default_server_urls` would prefer `x-fern-default-url`
@@ -2419,30 +2971,28 @@ impl CliApp {
             // `get_one` does, and a variable whose flag was skipped (built-in
             // collision) has no arg — so it is only consulted once
             // `try_get_one` has confirmed the arg exists.
-            let source = clap_value.and_then(|_| matches.value_source(name));
+            let source = resolved.as_ref().and_then(|(_, source)| *source);
             if source == Some(clap::parser::ValueSource::CommandLine) {
-                caller_pinned_any = true;
-                subs.insert(
-                    name.clone(),
-                    clap_value.expect("source implies present").clone(),
-                );
+                let value = clap_value.expect("source implies present").clone();
+                pinned.insert(name.clone(), value.clone());
+                subs.insert(name.clone(), value);
                 continue;
             }
             if let Some(value) = profile_var(name) {
-                caller_pinned_any = true;
+                pinned.insert(name.clone(), value.clone());
                 subs.insert(name.clone(), value);
                 continue;
             }
             if let Some(value) = clap_value {
                 if source == Some(clap::parser::ValueSource::EnvVariable) {
-                    caller_pinned_any = true;
+                        pinned.insert(name.clone(), value.clone());
                 }
                 subs.insert(name.clone(), value.clone());
             }
         }
 
-        // A spec variable whose flag was skipped (built-in or per-operation
-        // parameter collision) has no arg to read, so fall back to the
+        // A spec variable whose flag was skipped (built-in or duplicate
+        // global flag) has no arg to read, so fall back to the
         // `default` the spec declares for it — an unsubstituted `{var}` would
         // otherwise reach the request builder as a literal.
         for var in &spec_vars {
@@ -2454,7 +3004,10 @@ impl CliApp {
             }
         }
 
-        (subs, caller_pinned_any)
+        // Only caller-supplied values: spec defaults are the API author's, and
+        // with nothing pinned `x-fern-default-url` may replace them anyway.
+        validate_server_var_values(&collect_url_templates(doc), &pinned, &spec_vars)?;
+        Ok((subs, pinned))
     }
 
     /// Handle the `generate-skills` subcommand: validate the output
@@ -2574,10 +3127,14 @@ pub struct AppContext {
     /// `OutputPipeline` by [`AppContext::execute`] so custom commands
     /// honor the flag.
     pub(crate) quiet: bool,
-    /// Base URL override resolved from `--base-url` / `{NAME}_BASE_URL`.
-    /// Threaded into `invoke()` so custom command handlers respect the
-    /// override the same way direct CLI dispatch does.
+    /// Base URL override resolved from `--base-url` / active profile /
+    /// `{NAME}_BASE_URL`. Threaded into `invoke()` so custom command handlers
+    /// respect the override the same way direct CLI dispatch does.
     pub(crate) base_url_override: Option<String>,
+    /// Per-source base-URL overrides (`--base-url`, active profile, and
+    /// `{NAME}_BASE_URL`) so custom commands that target a different profile
+    /// can inspect or bypass the active profile's `base_url`.
+    pub(crate) base_url_overrides: crate::cli_args::BaseUrlOverrides,
     /// Whether `--debug` was passed on the command line. Stored for
     /// use by the executor (DBO-1.3) to dump HTTP traffic to stderr.
     pub(crate) debug: bool,
@@ -2595,6 +3152,7 @@ impl AppContext {
             entries: vec![BindingEntry { doc, auth_provider, http_config, global_headers, global_params }],
             quiet: false,
             base_url_override: None,
+            base_url_overrides: crate::cli_args::BaseUrlOverrides::default(),
             debug: false,
         }
     }
@@ -2604,8 +3162,14 @@ impl AppContext {
         self
     }
 
-    pub(crate) fn with_base_url_override(mut self, base_url_override: Option<String>) -> Self {
-        self.base_url_override = base_url_override;
+    pub(crate) fn with_base_url_overrides(
+        mut self,
+        base_url_overrides: crate::cli_args::BaseUrlOverrides,
+    ) -> Self {
+        self.base_url_override = base_url_overrides
+            .effective()
+            .map(|(url, _)| url.to_string());
+        self.base_url_overrides = base_url_overrides;
         self
     }
 
@@ -2754,6 +3318,10 @@ impl AppContext {
             query: None,
             table_columns: None,
             table_page_widths: Default::default(),
+            confirmation: None,
+            projection: None,
+            list_path: None,
+            record: false,
         };
         let extra_headers = self.extra_headers_for_entry(entry, method, params_json)?;
         let filtered_global_params = self.extra_global_params_for_entry(entry, method, params_json);
@@ -2948,10 +3516,27 @@ impl AppContext {
         &self.entries[0].http_config
     }
 
-    /// Returns the base-URL override resolved from `--base-url` /
-    /// `{NAME}_BASE_URL`, or `None` if not set.
+    /// Returns the base-URL override resolved from `--base-url`, the active
+    /// profile's `base_url`, or `{NAME}_BASE_URL`, or `None` if not set.
     pub fn base_url_override(&self) -> Option<&str> {
         self.base_url_override.as_deref()
+    }
+
+    /// Returns which source supplied [`Self::base_url_override`], or `None`
+    /// if no base-URL override is active.
+    pub fn base_url_override_source(&self) -> Option<crate::cli_args::BaseUrlSource> {
+        self.base_url_overrides.effective().map(|(_, source)| source)
+    }
+
+    /// Returns the base-URL overrides broken down by source (`--base-url`
+    /// flag, active profile, and `{NAME}_BASE_URL` env var), with any
+    /// `{var}` server-variable placeholders substituted.
+    ///
+    /// Useful for custom commands (such as `login`) that operate on a profile
+    /// other than the currently active one and therefore need `--base-url` /
+    /// env without mixing in the active profile's `base_url`.
+    pub fn base_url_overrides(&self) -> &crate::cli_args::BaseUrlOverrides {
+        &self.base_url_overrides
     }
 
     /// The base URL requests from this context go to, resolved the same way
@@ -3227,7 +3812,13 @@ pub(crate) fn collect_params_from_flags(
         // The clap arg ID may differ from the wire name when the wire
         // name collides with a built-in flag. Use the same resolution
         // function the command builder uses (FER-10430).
-        let arg_id = crate::openapi::commands::param_clap_arg_id(param_name);
+        let mut arg_id = crate::openapi::commands::param_clap_arg_id(param_name);
+        if param_def.positional {
+            let positional_id = crate::openapi::commands::positional_arg_id(param_name);
+            if matched_args.contains_id(&positional_id) && matched_args.get_one::<String>(&positional_id).is_some() {
+                arg_id = positional_id;
+            }
+        }
 
         if param_def.repeated {
             if matched_args.value_source(&arg_id)
@@ -3459,7 +4050,7 @@ pub(crate) fn missing_required_params(
         false
     };
 
-    names
+    let mut missing: Vec<String> = names
         .into_iter()
         .filter(|name| {
             let Some(def) = method.parameters.get(*name) else {
@@ -3482,7 +4073,60 @@ pub(crate) fn missing_required_params(
                     ))
         })
         .cloned()
-        .collect()
+        .collect();
+    if !body_json_supplied {
+        for group in &method.required_one_of {
+            let supplied = group
+                .iter()
+                .any(|name| alternative_supplied(name, params) || exempt.contains(name.as_str()));
+            if supplied {
+                continue;
+            }
+            if let Some(first) = group.iter().find(|name| method.parameters.contains_key(*name)) {
+                if !missing.contains(first) {
+                    missing.push(first.clone());
+                }
+            }
+        }
+    }
+    missing
+}
+
+/// Whether `name` was given, directly or through its leaf flags
+/// (`--from.email` supplies `from`).
+fn alternative_supplied(name: &str, params: &serde_json::Map<String, serde_json::Value>) -> bool {
+    params.contains_key(name)
+        || params
+            .keys()
+            .any(|key| key.strip_prefix(name).is_some_and(|rest| rest.starts_with('.')))
+}
+
+/// The parameters to offer once `name` was left empty: for each unsatisfied
+/// `required_one_of` group `name` belongs to, its next alternative.
+fn next_alternatives(
+    method: &RestMethod,
+    name: &str,
+    params: &serde_json::Map<String, serde_json::Value>,
+    asked: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut next = Vec::new();
+    for group in &method.required_one_of {
+        if group.iter().any(|n| alternative_supplied(n, params)) {
+            continue;
+        }
+        let Some(index) = group.iter().position(|n| n == name) else {
+            continue;
+        };
+        if let Some(alternative) = group[index + 1..]
+            .iter()
+            .find(|n| method.parameters.contains_key(*n) && !asked.contains(*n))
+        {
+            if !next.contains(alternative) {
+                next.push(alternative.clone());
+            }
+        }
+    }
+    next
 }
 
 /// Ask for each of `missing` on `out`, reading answers from `input`. An empty
@@ -3494,20 +4138,30 @@ pub(crate) fn prompt_for_params(
     input: &mut impl std::io::BufRead,
     out: &mut impl std::io::Write,
 ) -> Result<(), CliError> {
-    for name in missing {
+    let mut queue: std::collections::VecDeque<String> = missing.iter().cloned().collect();
+    let mut asked = std::collections::HashSet::new();
+    while let Some(name) = queue.pop_front() {
+        let name = &name;
         let Some(def) = method.parameters.get(name) else {
             continue;
         };
-        let flag = crate::openapi::commands::resolve_param_flag_name(def, name)
-            .unwrap_or_else(|| crate::text::to_kebab_flag(name));
-        let hint = if def.repeated {
-            " (comma-separated)"
-        } else if def.param_type.as_deref() == Some("object") && def.shorthand_field.is_none() {
-            " (JSON)"
-        } else {
-            ""
-        };
-        let _ = write!(out, "--{flag}{hint}: ");
+        let mut groups = method.required_one_of.iter().filter(|g| g.contains(name)).peekable();
+        let only_an_alternative = !def.required && groups.peek().is_some();
+        if !asked.insert(name.clone())
+            || (only_an_alternative
+                && groups.all(|g| g.iter().any(|n| alternative_supplied(n, params))))
+        {
+            continue;
+        }
+        let next = next_alternatives(method, name, params, &asked);
+        let mut label = prompt_label(def, name);
+        if let Some(next) = next.first() {
+            let next_def = &method.parameters[next];
+            let flag = crate::openapi::commands::resolve_param_flag_name(next_def, next)
+                .unwrap_or_else(|| crate::text::to_kebab_flag(next));
+            label.push_str(&format!(" [leave empty to use --{flag} instead]"));
+        }
+        let _ = write!(out, "{label}: ");
         let _ = out.flush();
         let mut answer = String::new();
         let read = input
@@ -3520,11 +4174,88 @@ pub(crate) fn prompt_for_params(
         }
         let answer = answer.trim();
         if answer.is_empty() {
+            let mut next = next.into_iter();
+            if let Some(first) = next.next() {
+                queue.push_front(first);
+            }
+            for other in next {
+                if !queue.contains(&other) {
+                    queue.push_back(other);
+                }
+            }
             continue;
         }
         params.insert(name.clone(), prompted_value_to_json(def, answer)?);
     }
     Ok(())
+}
+
+/// A spec value as prompt text, or `None` when it wouldn't read well inline
+/// (objects, empty or long values).
+fn prompt_hint_value(value: &serde_json::Value) -> Option<String> {
+    let scalar = |v: &serde_json::Value| match v {
+        serde_json::Value::String(s) => Some(s.trim().to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    };
+    let text = match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .map(scalar)
+            .collect::<Option<Vec<_>>>()?
+            .join(","),
+        other => scalar(other)?,
+    };
+    (!text.is_empty() && text.chars().count() <= 60 && !text.contains('\n')).then_some(text)
+}
+
+/// What a missing-parameter prompt shows: the spec's description as the
+/// question, then the flag and how to type the value, e.g.
+/// `The SID of the Message resource (--message-id)`. Falls back to the bare
+/// flag when the spec has no description.
+fn prompt_label(def: &crate::openapi::discovery::MethodParameter, name: &str) -> String {
+    let flag = crate::openapi::commands::resolve_param_flag_name(def, name)
+        .unwrap_or_else(|| crate::text::to_kebab_flag(name));
+    let mut hints = vec![format!("--{flag}")];
+    if def.repeated {
+        hints.push("comma-separated".to_string());
+    } else if def.param_type.as_deref() == Some("object") && def.shorthand_field.is_none() {
+        hints.push("JSON".to_string());
+    }
+    if let Some(values) = def.enum_values.as_ref().filter(|v| !v.is_empty() && v.len() <= 8) {
+        hints.push(format!("one of: {}", values.join(", ")));
+    }
+    if let Some(shape) = def
+        .pattern
+        .as_deref()
+        .filter(|_| def.enum_values.is_none())
+        .map(crate::text::describe_pattern_brief)
+        .filter(|shape| !shape.contains('`'))
+    {
+        hints.push(shape);
+    }
+    if let Some(example) = def.example.as_ref().and_then(prompt_hint_value) {
+        hints.push(format!("e.g. {example}"));
+    }
+    if let Some(default) = def
+        .documentation_default_value
+        .as_ref()
+        .and_then(prompt_hint_value)
+    {
+        hints.push(format!("default: {default}"));
+    }
+    let question = def
+        .description
+        .as_deref()
+        .map(|d| crate::text::first_sentence(d).replace('`', ""))
+        .map(|d| d.trim().trim_end_matches(['.', ':']).to_string())
+        .filter(|d| !d.is_empty());
+    match question {
+        Some(question) => format!("{question} ({})", hints.join(", ")),
+        None if hints.len() == 1 => hints.remove(0),
+        None => format!("{} ({})", hints[0], hints[1..].join(", ")),
+    }
 }
 
 /// Convert a prompt answer the way the equivalent flag value would be.
@@ -5881,6 +6612,221 @@ paths:
         );
     }
 
+    fn about_at(cli: &clap::Command, path: &[&str]) -> String {
+        let mut cmd = cli;
+        for name in path {
+            cmd = cmd
+                .find_subcommand(name)
+                .unwrap_or_else(|| panic!("missing subcommand {name} in {path:?}"));
+        }
+        cmd.get_about().map(|s| s.to_string()).unwrap_or_default()
+    }
+
+    const MESSAGING_SPEC: &str = r#"
+openapi: "3.0.0"
+info:
+  title: Messages
+  description: Send and receive SMS, MMS and WhatsApp messages. Covers every channel.
+  version: "1.0"
+tags:
+  - name: Services
+    description: Create and manage Messaging Services, which group senders into a pool.
+paths:
+  /v1/Messaging/Services:
+    get:
+      tags: [Services]
+      x-fern-sdk-group-name: ["services"]
+      x-fern-sdk-method-name: list
+      responses: { "200": { description: ok } }
+  /v1/Messaging/Services/{Sid}/Senders:
+    get:
+      tags: [Services]
+      x-fern-sdk-group-name: ["services", "senders"]
+      x-fern-sdk-method-name: list
+      parameters:
+        - { name: Sid, in: path, required: true, schema: { type: string } }
+      responses: { "200": { description: ok } }
+"#;
+
+    const VOICE_SPEC: &str = r#"
+openapi: "3.0.0"
+info:
+  title: Voice
+  description: Make and manage phone calls.
+  version: "1.0"
+tags:
+  - name: Services
+    description: Manage Voice services.
+  - name: Calls
+    description: Place and inspect calls.
+paths:
+  /v1/Voice/Services:
+    get:
+      tags: [Services]
+      x-fern-sdk-group-name: ["services"]
+      x-fern-sdk-method-name: list
+      responses: { "200": { description: ok } }
+  /v1/Calls:
+    get:
+      tags: [Calls]
+      x-fern-sdk-group-name: ["calls"]
+      x-fern-sdk-method-name: list
+      responses: { "200": { description: ok } }
+"#;
+
+    #[test]
+    fn test_namespaced_specs_describe_their_own_groups() {
+        let app = CliApp::new("test")
+            .spec_under("messaging", MESSAGING_SPEC)
+            .spec_under("voice", VOICE_SPEC);
+        let doc = app.build_doc().unwrap();
+        let cli = crate::openapi::commands::build_cli(&doc);
+
+        assert_eq!(
+            about_at(&cli, &["messaging"]),
+            "Send and receive SMS, MMS and WhatsApp messages."
+        );
+        assert_eq!(about_at(&cli, &["voice"]), "Make and manage phone calls.");
+        assert_eq!(
+            about_at(&cli, &["messaging", "services"]),
+            "Create and manage Messaging Services, which group senders into a pool."
+        );
+        assert_eq!(
+            about_at(&cli, &["voice", "services"]),
+            "Manage Voice services."
+        );
+        assert_eq!(
+            about_at(&cli, &["voice", "calls"]),
+            "Place and inspect calls."
+        );
+        // A nested group takes only the tag named after it, never its
+        // parent's.
+        assert_eq!(
+            about_at(&cli, &["messaging", "services", "senders"]),
+            "Operations on 'senders'"
+        );
+        let namespace = cli.find_subcommand("messaging").unwrap();
+        assert_eq!(
+            namespace.get_long_about().map(|s| s.to_string()).as_deref(),
+            Some("Send and receive SMS, MMS and WhatsApp messages. Covers every channel."),
+        );
+    }
+
+    #[test]
+    fn test_nested_group_takes_tag_named_after_it() {
+        let spec = r#"
+openapi: "3.0.0"
+info: { title: Messages, version: "1.0" }
+tags:
+  - name: Messages
+    description: Send and fetch messages.
+  - name: Media
+    description: Media attached to a message.
+paths:
+  /v1/Messages:
+    get:
+      tags: [Messages]
+      x-fern-sdk-group-name: ["messages"]
+      x-fern-sdk-method-name: list
+      responses: { "200": { description: ok } }
+  /v1/Messages/{sid}/Media:
+    get:
+      tags: [Media]
+      x-fern-sdk-group-name: ["messages", "media"]
+      x-fern-sdk-method-name: list
+      parameters:
+        - { name: sid, in: path, required: true, schema: { type: string } }
+      responses: { "200": { description: ok } }
+"#;
+        for app in [
+            CliApp::new("test").spec(spec),
+            CliApp::new("test").spec_under("messaging", spec),
+        ] {
+            let prefix: &[&str] = if app.specs[0].prefix_path.is_empty() {
+                &[]
+            } else {
+                &["messaging"]
+            };
+            let doc = app.build_doc().unwrap();
+            let cli = crate::openapi::commands::build_cli(&doc);
+            let at = |rest: &[&str]| {
+                let path: Vec<&str> = prefix.iter().chain(rest).copied().collect();
+                about_at(&cli, &path)
+            };
+            assert_eq!(at(&["messages"]), "Send and fetch messages.");
+            assert_eq!(at(&["messages", "media"]), "Media attached to a message.");
+        }
+    }
+
+    #[test]
+    fn test_nested_namespace_takes_its_own_spec_description() {
+        let bulk = r#"
+openapi: "3.0.0"
+info: { title: Bulk, description: Send one message to many recipients., version: "1.0" }
+paths:
+  /v1/Bulk:
+    post:
+      x-fern-sdk-group-name: ["bulk"]
+      x-fern-sdk-method-name: send
+      responses: { "200": { description: ok } }
+"#;
+        let app = CliApp::new("test").spec_under("messaging/bulk-messages", bulk);
+        let doc = app.build_doc().unwrap();
+        let cli = crate::openapi::commands::build_cli(&doc);
+        assert_eq!(about_at(&cli, &["messaging"]), "Operations on 'messaging'");
+        assert_eq!(
+            about_at(&cli, &["messaging", "bulk-messages"]),
+            "Send one message to many recipients."
+        );
+    }
+
+    #[test]
+    fn test_namespace_tag_outranks_info_description() {
+        let spec = r#"
+openapi: "3.0.0"
+info: { title: Verify, description: Spec overview., version: "1.0" }
+tags:
+  - name: Verify
+    description: Verify phone numbers and emails.
+paths:
+  /v1/Services:
+    get:
+      x-fern-sdk-group-name: ["services"]
+      x-fern-sdk-method-name: list
+      responses: { "200": { description: ok } }
+"#;
+        let doc = CliApp::new("test")
+            .spec_under("verify", spec)
+            .build_doc()
+            .unwrap();
+        let cli = crate::openapi::commands::build_cli(&doc);
+        assert_eq!(
+            about_at(&cli, &["verify"]),
+            "Verify phone numbers and emails."
+        );
+    }
+
+    #[test]
+    fn test_namespaced_spec_tags_do_not_describe_root_groups() {
+        let root = r#"
+openapi: "3.0.0"
+info: { title: Root, version: "1.0" }
+paths:
+  /services:
+    get:
+      x-fern-sdk-group-name: ["services"]
+      x-fern-sdk-method-name: list
+      responses: { "200": { description: ok } }
+"#;
+        let doc = CliApp::new("test")
+            .spec_under("messaging", MESSAGING_SPEC)
+            .spec(root)
+            .build_doc()
+            .unwrap();
+        let cli = crate::openapi::commands::build_cli(&doc);
+        assert_eq!(about_at(&cli, &["services"]), "Operations on 'services'");
+    }
+
     #[test]
     fn test_multi_spec_collision_error() {
         let spec = r#"
@@ -6041,6 +6987,163 @@ paths:
             acc["ErrorResponse"].description.as_deref(),
             Some("first"),
             "first write should win"
+        );
+    }
+
+    const PHONE_NUMBERS_CREATE_SPEC: &str = r##"
+openapi: "3.0.0"
+info: { title: Phone Numbers, version: "1.0" }
+components:
+  schemas:
+    Service:
+      type: object
+      required: [PhoneNumber]
+      properties:
+        PhoneNumber: { type: string }
+        Owner: { $ref: "#/components/schemas/Account" }
+    Account:
+      type: object
+      properties:
+        sid: { type: string }
+paths:
+  /v1/PhoneNumbers:
+    post:
+      operationId: CreatePhoneNumber
+      x-fern-sdk-group-name: phoneNumbers
+      x-fern-sdk-method-name: create
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [PhoneNumber]
+              properties:
+                PhoneNumber: { type: string }
+      responses:
+        "201":
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Service" }
+"##;
+
+    const MESSAGING_CREATE_SPEC: &str = r##"
+openapi: "3.0.0"
+info: { title: Messaging, version: "1.0" }
+components:
+  schemas:
+    Service:
+      type: object
+      required: [PhoneNumberSid]
+      properties:
+        PhoneNumberSid: { type: string }
+        Owner: { $ref: "#/components/schemas/Account" }
+    Account:
+      type: object
+      properties:
+        account_sid: { type: string }
+paths:
+  /v1/Services/{ServiceSid}/PhoneNumbers:
+    post:
+      operationId: CreatePhoneNumber
+      x-fern-sdk-group-name: phoneNumbers
+      x-fern-sdk-method-name: create
+      parameters:
+        - { name: ServiceSid, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [PhoneNumberSid]
+              properties:
+                PhoneNumberSid: { type: string }
+      responses:
+        "201":
+          description: ok
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Service" }
+"##;
+
+    fn create_method<'a>(doc: &'a RestDescription, path: &[&str]) -> &'a RestMethod {
+        let mut resource = &doc.resources[path[0]];
+        for name in &path[1..] {
+            resource = &resource.resources[*name];
+        }
+        &resource.methods["create"]
+    }
+
+    #[test]
+    fn test_same_operation_id_across_specs_keeps_each_specs_schemas() {
+        let app = CliApp::new("test")
+            .spec_under("messaging", MESSAGING_CREATE_SPEC)
+            .spec_under("phone-numbers", PHONE_NUMBERS_CREATE_SPEC);
+        let doc = app.build_doc().unwrap();
+
+        let cases = [
+            (
+                &["messaging", "phone-numbers"][..],
+                "PhoneNumberSid",
+                "account_sid",
+            ),
+            (&["phone-numbers"][..], "PhoneNumber", "sid"),
+        ];
+        for (path, body_field, owner_field) in cases {
+            let method = create_method(&doc, path);
+            let request = method
+                .request
+                .as_ref()
+                .unwrap()
+                .schema_ref
+                .as_deref()
+                .unwrap();
+            assert_eq!(
+                doc.schemas[request].required,
+                vec![body_field.to_string()],
+                "{path:?}"
+            );
+
+            let response = method
+                .response
+                .as_ref()
+                .unwrap()
+                .schema_ref
+                .as_deref()
+                .unwrap();
+            let service = &doc.schemas[response];
+            assert_eq!(service.required, vec![body_field.to_string()], "{path:?}");
+            // Refs nested inside a renamed spec's schemas follow the rename.
+            let owner = service.properties["Owner"].schema_ref.as_deref().unwrap();
+            assert!(
+                doc.schemas[owner].properties.contains_key(owner_field),
+                "{path:?}"
+            );
+        }
+        assert!(doc
+            .schemas
+            .contains_key("phone-numbers/CreatePhoneNumber_request"));
+    }
+
+    #[test]
+    fn test_same_operation_id_in_unprefixed_specs_keeps_each_specs_schemas() {
+        let app = CliApp::new("test")
+            .spec(MESSAGING_CREATE_SPEC)
+            .spec(&PHONE_NUMBERS_CREATE_SPEC.replace("phoneNumbers", "numbers"));
+        let doc = app.build_doc().unwrap();
+
+        let messaging = create_method(&doc, &["phone-numbers"]);
+        let numbers = create_method(&doc, &["numbers"]);
+        let schema_of = |m: &RestMethod| {
+            doc.schemas[m.request.as_ref().unwrap().schema_ref.as_deref().unwrap()]
+                .required
+                .clone()
+        };
+        assert_eq!(schema_of(messaging), vec!["PhoneNumberSid".to_string()]);
+        assert_eq!(schema_of(numbers), vec!["PhoneNumber".to_string()]);
+        assert_eq!(
+            numbers.request.as_ref().unwrap().schema_ref.as_deref(),
+            Some("CreatePhoneNumber_request#2")
         );
     }
 
@@ -6593,7 +7696,7 @@ paths:
         let matches = cli
             .try_get_matches_from(["t", "core", "messages", "list-message"])
             .expect("parses with no flags");
-        app.apply_server_vars(&mut doc, &matches);
+        app.apply_server_vars(&mut doc, &matches).unwrap();
 
         let list = doc.resources["core"].resources["messages"]
             .methods
@@ -6602,14 +7705,7 @@ paths:
         assert_eq!(list.root_url, "https://api.twilio.com");
     }
 
-    #[test]
-    fn test_spec_server_variable_flag_colliding_with_operation_param_falls_back_to_default() {
-        // A `global(true)` long name that a per-operation parameter also uses
-        // makes clap reject the whole command tree, so the flag is skipped —
-        // and the variable resolves to its declared `default` instead, which
-        // still yields a sendable URL.
-        let app = CliApp::new("t").spec(
-            r#"
+    const SERVER_VAR_SHADOWED_BY_PARAM_SPEC: &str = r#"
 openapi: "3.0.0"
 info: { title: "T", version: "1.0" }
 servers:
@@ -6624,18 +7720,77 @@ paths:
       parameters:
         - { name: region, in: query, schema: { type: string } }
       responses: { "200": { description: ok } }
-"#,
-        );
+  /others:
+    get:
+      x-fern-sdk-group-name: ["others"]
+      x-fern-sdk-method-name: list
+      responses: { "200": { description: ok } }
+"#;
+
+    fn server_var_with_param_collision(args: &[&str]) -> (RestDescription, clap::ArgMatches) {
+        let app = CliApp::new("t").spec(SERVER_VAR_SHADOWED_BY_PARAM_SPEC);
         let mut doc = app.build_doc().unwrap();
         let cli = app.decorate_command(&doc, crate::openapi::commands::build_cli(&doc));
         let matches = cli
-            .try_get_matches_from(["t", "things", "list"])
+            .try_get_matches_from(args)
             .expect("command tree must still build and parse");
-        app.apply_server_vars(&mut doc, &matches);
+        app.apply_server_vars(&mut doc, &matches).unwrap();
+        (doc, matches)
+    }
 
+    #[test]
+    fn test_spec_server_variable_flag_colliding_with_operation_param_falls_back_to_default() {
+        // The operation's own `--region` wins there; the variable resolves to
+        // its declared `default`, which still yields a sendable URL.
+        let (doc, matches) =
+            server_var_with_param_collision(&["t", "things", "list", "--region", "eu"]);
         assert_eq!(doc.root_url, "https://api.us1.example.com");
         let list = doc.resources["things"].methods.get("list").unwrap();
         assert_eq!(list.root_url, "https://api.us1.example.com");
+        let (_, sub) = matches.subcommand().unwrap();
+        let (_, leaf) = sub.subcommand().unwrap();
+        assert_eq!(
+            leaf.get_one::<String>("region").map(String::as_str),
+            Some("eu")
+        );
+    }
+
+    #[test]
+    fn test_spec_server_variable_flag_stays_global_where_no_param_collides() {
+        // Only the command that declares `--region` loses the global flag, as
+        // for a generator-registered variable; every other command keeps it.
+        let (doc, _) = server_var_with_param_collision(&["t", "others", "list", "--region", "eu"]);
+        let list = doc.resources["others"].methods.get("list").unwrap();
+        assert_eq!(list.root_url, "https://api.eu.example.com");
+        let (doc, _) = server_var_with_param_collision(&["t", "--region", "eu", "others", "list"]);
+        assert_eq!(doc.root_url, "https://api.eu.example.com");
+    }
+
+    #[test]
+    fn test_spec_server_variable_flag_help_matches_where_it_parses() {
+        let app = CliApp::new("t").spec(SERVER_VAR_SHADOWED_BY_PARAM_SPEC);
+        let doc = app.build_doc().unwrap();
+        let mut cli = app.decorate_command(&doc, crate::openapi::commands::build_cli(&doc));
+        cli.build();
+        let visible_region = |cmd: &clap::Command| {
+            cmd.get_arguments()
+                .filter(|a| a.get_long() == Some("region") && !a.is_hide_set())
+                .map(|a| a.get_id().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(visible_region(&cli), vec!["region@server-var"]);
+        let others = cli
+            .find_subcommand("others")
+            .unwrap()
+            .find_subcommand("list")
+            .unwrap();
+        assert_eq!(visible_region(others), vec!["region@server-var"]);
+        let things = cli
+            .find_subcommand("things")
+            .unwrap()
+            .find_subcommand("list")
+            .unwrap();
+        assert_eq!(visible_region(things), vec!["region"]);
     }
 
     #[test]
@@ -6672,12 +7827,123 @@ paths:
         let matches = cli
             .try_get_matches_from(["t", "messages", "list-message"])
             .expect("parses with no flags");
-        app.apply_server_vars(&mut doc, &matches);
+        app.apply_server_vars(&mut doc, &matches).unwrap();
 
         assert_eq!(doc.root_url, "https://api.twilio.com");
         assert_eq!(doc.servers[0].url, "https://api.twilio.com");
         let list = doc.resources["messages"].methods.get("list-message").unwrap();
         assert_eq!(list.root_url, "https://api.twilio.com");
+    }
+
+    fn server_var_result(args: &[&str]) -> Result<RestDescription, CliError> {
+        let app = CliApp::new("t").spec(TWILIO_SHAPED_SPEC);
+        let mut doc = app.build_doc().unwrap();
+        let cli = app.decorate_command(&doc, crate::openapi::commands::build_cli(&doc));
+        let matches = cli.try_get_matches_from(args).unwrap();
+        app.apply_server_vars(&mut doc, &matches).map(|()| doc)
+    }
+
+    #[test]
+    fn test_validate_server_var_values_rejects_value_outside_enum() {
+        // Flags are already checked by clap; env vars and profiles reach this check.
+        let doc = CliApp::new("t").spec(TWILIO_SHAPED_SPEC).build_doc().unwrap();
+        let subs = HashMap::from([("region".to_string(), "eu9".to_string())]);
+        let err = validate_server_var_values(
+            &collect_url_templates(&doc),
+            &subs,
+            &collect_spec_server_variables(&doc),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("expected one of: us1, ie1, au1"), "{err}");
+    }
+
+    #[test]
+    fn test_validate_server_var_values_accepts_a_host_with_a_port() {
+        let templates = vec!["http://{host}/v1".to_string()];
+        let check = |value: &str| {
+            let subs = HashMap::from([("host".to_string(), value.to_string())]);
+            validate_server_var_values(&templates, &subs, &[]).is_ok()
+        };
+        assert!(check("127.0.0.1:8080"));
+        assert!(check("api.example.com"));
+        for bad in ["", ":8080", "host:", "host:80a", "host:123456", "a@b.test:80", "a.test:80/x", "a:b:80"] {
+            assert!(!check(bad), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn test_apply_server_vars_rejects_host_injection_even_without_enum() {
+        let spec = TWILIO_SHAPED_SPEC.replace("        enum: [us1, ie1, au1]\n", "");
+        for bad in ["x@evil.com/?", "evil.com#", "us1:8080/x", "us1:", "us1\n", ""] {
+            let app = CliApp::new("t").spec(&spec);
+            let mut doc = app.build_doc().unwrap();
+            let cli = app.decorate_command(&doc, crate::openapi::commands::build_cli(&doc));
+            let matches = cli
+                .try_get_matches_from(["t", "--region", bad, "messages", "list-message"])
+                .unwrap();
+            assert!(
+                app.apply_server_vars(&mut doc, &matches).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_apply_server_vars_ignores_unpinned_empty_default() {
+        // Nothing pinned: `x-fern-default-url` replaces the template, so the
+        // spec's empty default never reaches a URL and must not be rejected.
+        let spec = TWILIO_SHAPED_SPEC
+            .replace("        enum: [us1, ie1, au1]\n", "")
+            .replace("default: us1", "default: \"\"");
+        let app = CliApp::new("t").spec(&spec);
+        let mut doc = app.build_doc().unwrap();
+        let cli = app.decorate_command(&doc, crate::openapi::commands::build_cli(&doc));
+        let matches = cli.try_get_matches_from(["t", "messages", "list-message"]).unwrap();
+        app.apply_server_vars(&mut doc, &matches).unwrap();
+        assert_eq!(doc.root_url, "https://api.twilio.com");
+    }
+
+    #[test]
+    fn test_apply_server_vars_ignores_builtin_flag_with_same_name() {
+        // `{format}` collides with the built-in `--format`, so its flag is
+        // skipped; the output format must not be read as the server variable.
+        let spec = TWILIO_SHAPED_SPEC
+            .replace("    x-fern-default-url: \"https://api.twilio.com\"\n", "")
+            .replace("{region}", "{format}")
+            .replace("      region:\n", "      format:\n");
+        let app = CliApp::new("t").spec(&spec);
+        let mut doc = app.build_doc().unwrap();
+        let cli = app.decorate_command(&doc, crate::openapi::commands::build_cli(&doc));
+        let matches = cli
+            .try_get_matches_from(["t", "--format", "json", "messages", "list-message"])
+            .unwrap();
+        app.apply_server_vars(&mut doc, &matches).unwrap();
+        assert_eq!(doc.root_url, "https://api.us1.twilio.com");
+    }
+
+    #[test]
+    fn test_apply_server_vars_accepts_enum_value() {
+        let doc = server_var_result(&["t", "--region", "ie1", "messages", "list-message"]).unwrap();
+        assert_eq!(doc.root_url, "https://api.ie1.twilio.com");
+    }
+
+    #[test]
+    fn test_substitute_base_url_vars_rejects_injected_region() {
+        let spec = TWILIO_SHAPED_SPEC.replace("        enum: [us1, ie1, au1]\n", "");
+        let app = CliApp::new("t").spec(&spec);
+        let doc = app.build_doc().unwrap();
+        let cli = app.decorate_command(&doc, crate::openapi::commands::build_cli(&doc));
+        let matches = cli
+            .try_get_matches_from(["t", "--region", "x@evil.com/?", "messages", "list-message"])
+            .unwrap();
+        assert!(app
+            .substitute_base_url_vars(
+                Some("https://api.stage-{region}.twilio.com".to_string()),
+                &doc,
+                &matches,
+                None,
+            )
+            .is_err());
     }
 
     #[test]
@@ -6694,13 +7960,13 @@ paths:
             .try_get_matches_from(["t", "--region", "ie1", "messages", "list-message"])
             .unwrap();
         assert_eq!(
-            app.substitute_base_url_vars(stage.clone(), &doc, &pinned, None).as_deref(),
+            app.substitute_base_url_vars(stage.clone(), &doc, &pinned, None).unwrap().as_deref(),
             Some("https://api.stage-ie1.twilio.com")
         );
 
         let defaulted = cli.try_get_matches_from(["t", "messages", "list-message"]).unwrap();
         assert_eq!(
-            app.substitute_base_url_vars(stage, &doc, &defaulted, None).as_deref(),
+            app.substitute_base_url_vars(stage, &doc, &defaulted, None).unwrap().as_deref(),
             Some("https://api.stage-us1.twilio.com")
         );
         assert_eq!(
@@ -6710,10 +7976,11 @@ paths:
                 &defaulted,
                 None,
             )
+            .unwrap()
             .as_deref(),
             Some("http://127.0.0.1:8080/{unknown}")
         );
-        assert_eq!(app.substitute_base_url_vars(None, &doc, &defaulted, None), None);
+        assert_eq!(app.substitute_base_url_vars(None, &doc, &defaulted, None).unwrap(), None);
     }
 
     #[test]
@@ -6726,7 +7993,7 @@ paths:
         let matches = cli
             .try_get_matches_from(["t", "--region", "ie1", "messages", "list-message"])
             .expect("parses --region from the spec's server variables");
-        app.apply_server_vars(&mut doc, &matches);
+        app.apply_server_vars(&mut doc, &matches).unwrap();
 
         assert_eq!(doc.root_url, "https://api.ie1.twilio.com");
         let list = doc.resources["messages"].methods.get("list-message").unwrap();
@@ -6768,7 +8035,7 @@ paths:
         let mut doc = app.build_doc().unwrap();
         let cli = app.decorate_command(&doc, crate::openapi::commands::build_cli(&doc));
         let matches = cli.try_get_matches_from(["t", "things", "list"]).unwrap();
-        app.apply_server_vars(&mut doc, &matches);
+        app.apply_server_vars(&mut doc, &matches).unwrap();
 
         assert_eq!(doc.root_url, "https://api.us-east-1.example.com");
     }
@@ -6802,7 +8069,7 @@ paths:
             .clone()
             .try_get_matches_from(["t", "uploads", "create"])
             .unwrap();
-        app.apply_server_vars(&mut doc_default, &matches);
+        app.apply_server_vars(&mut doc_default, &matches).unwrap();
         let create = doc_default.resources["uploads"].methods.get("create").unwrap();
         assert_eq!(create.servers[0].url, "https://upload.example.com");
 
@@ -6811,7 +8078,7 @@ paths:
         let matches = cli
             .try_get_matches_from(["t", "--region", "ie1", "uploads", "create"])
             .unwrap();
-        app.apply_server_vars(&mut doc_pinned, &matches);
+        app.apply_server_vars(&mut doc_pinned, &matches).unwrap();
         let create = doc_pinned.resources["uploads"].methods.get("create").unwrap();
         assert_eq!(create.servers[0].url, "https://upload.ie1.example.com");
     }
@@ -7750,6 +9017,178 @@ paths:
             prompted_value_to_json(&scalar_or_array, "a,b").unwrap(),
             serde_json::json!(["a", "b"]),
         );
+    }
+
+    fn one_of_method() -> crate::openapi::discovery::RestMethod {
+        let body = |desc: &str| crate::openapi::discovery::MethodParameter {
+            param_type: Some("string".to_string()),
+            location: Some("body".to_string()),
+            description: Some(desc.to_string()),
+            ..Default::default()
+        };
+        let mut params = std::collections::HashMap::new();
+        params.insert("to".to_string(), crate::openapi::discovery::MethodParameter {
+            required: true,
+            ..body("The recipient.")
+        });
+        params.insert("from".to_string(), body("The sender."));
+        params.insert("subject".to_string(), body("The sender service."));
+        crate::openapi::discovery::RestMethod {
+            parameters: params,
+            parameter_order: vec!["to".to_string()],
+            required_one_of: vec![vec!["from".to_string(), "subject".to_string()]],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_missing_required_params_offers_first_of_unsatisfied_group() {
+        let method = one_of_method();
+        let none = std::collections::HashSet::new();
+        let mut params = serde_json::Map::new();
+        let matches = shorthand_matches(&[]);
+        assert_eq!(missing_required_params(&matches, &method, &params, &none), vec!["to", "from"]);
+        params.insert("subject".to_string(), serde_json::json!("x"));
+        assert_eq!(missing_required_params(&matches, &method, &params, &none), vec!["to"]);
+        let json = shorthand_matches(&["--json", "{}"]);
+        assert!(missing_required_params(&json, &method, &serde_json::Map::new(), &none).is_empty());
+    }
+
+    #[test]
+    fn test_prompt_for_params_falls_through_group_alternatives() {
+        let method = one_of_method();
+        let mut params = serde_json::Map::new();
+        let mut input = std::io::Cursor::new(b"+1555\n\nMG1\n".to_vec());
+        let mut out = Vec::new();
+        prompt_for_params(
+            &["to".to_string(), "from".to_string()],
+            &method,
+            &mut params,
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(params.get("to"), Some(&serde_json::json!("+1555")));
+        assert!(!params.contains_key("from"));
+        assert_eq!(params.get("subject"), Some(&serde_json::json!("MG1")));
+        let shown = String::from_utf8(out).unwrap();
+        assert!(
+            shown.contains("The sender (--from) [leave empty to use --subject instead]: "),
+            "{shown}"
+        );
+        assert!(shown.contains("The sender service (--subject): "), "{shown}");
+    }
+
+    #[test]
+    fn test_missing_required_params_counts_leaf_flags_as_supplying_an_alternative() {
+        let method = one_of_method();
+        let none = std::collections::HashSet::new();
+        let mut params = serde_json::Map::new();
+        params.insert("from.email".to_string(), serde_json::json!("a@x.com"));
+        let matches = shorthand_matches(&[]);
+        assert_eq!(missing_required_params(&matches, &method, &params, &none), vec!["to"]);
+    }
+
+    #[test]
+    fn test_prompt_for_params_covers_every_group_sharing_a_skipped_alternative() {
+        let mut method = one_of_method();
+        let mut media = method.parameters["subject"].clone();
+        media.description = Some("The media.".to_string());
+        method.parameters.insert("media".to_string(), media);
+        method.required_one_of = vec![
+            vec!["from".to_string(), "subject".to_string()],
+            vec!["from".to_string(), "media".to_string()],
+        ];
+        let mut params = serde_json::Map::new();
+        let mut input = std::io::Cursor::new(b"\nMG1\nhttp://m\n".to_vec());
+        let mut out = Vec::new();
+        prompt_for_params(&["from".to_string()], &method, &mut params, &mut input, &mut out).unwrap();
+        assert_eq!(params.get("subject"), Some(&serde_json::json!("MG1")));
+        assert_eq!(params.get("media"), Some(&serde_json::json!("http://m")));
+    }
+
+    fn overlapping_method(groups: &[&[&str]]) -> crate::openapi::discovery::RestMethod {
+        let mut method = one_of_method();
+        let template = method.parameters["subject"].clone();
+        for name in ["a", "b", "c"] {
+            let mut def = template.clone();
+            def.description = Some(format!("Field {name}."));
+            method.parameters.insert(name.to_string(), def);
+        }
+        method.required_one_of =
+            groups.iter().map(|g| g.iter().map(|n| n.to_string()).collect()).collect();
+        method
+    }
+
+    #[test]
+    fn test_prompt_for_params_skips_alternatives_of_groups_already_satisfied() {
+        let method = overlapping_method(&[&["a", "b"], &["a", "c", "b"]]);
+        let mut params = serde_json::Map::new();
+        let mut input = std::io::Cursor::new(b"\nB\nC\n".to_vec());
+        let mut out = Vec::new();
+        prompt_for_params(&["a".to_string()], &method, &mut params, &mut input, &mut out).unwrap();
+        assert_eq!(params.get("b"), Some(&serde_json::json!("B")));
+        assert!(!params.contains_key("c"), "{params:?}");
+    }
+
+    #[test]
+    fn test_prompt_for_params_asks_each_alternative_at_most_once() {
+        let method = overlapping_method(&[&["a", "b"], &["b", "a"]]);
+        let mut params = serde_json::Map::new();
+        let mut input = std::io::Cursor::new(b"\n\n\n\nlate\n".to_vec());
+        let mut out = Vec::new();
+        prompt_for_params(&["a".to_string()], &method, &mut params, &mut input, &mut out).unwrap();
+        assert!(params.is_empty(), "{params:?}");
+        let shown = String::from_utf8(out).unwrap();
+        assert_eq!(shown.matches("(--a)").count(), 1, "{shown}");
+        assert_eq!(shown.matches("(--b)").count(), 1, "{shown}");
+    }
+
+    #[test]
+    fn test_prompt_label_uses_description_and_choices() {
+        use crate::openapi::discovery::MethodParameter;
+        let described = MethodParameter {
+            param_type: Some("string".to_string()),
+            description: Some("The SID of the `Message` resource. Starts with SM.".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            prompt_label(&described, "message_id"),
+            "The SID of the Message resource (--message-id)"
+        );
+        let choice = MethodParameter {
+            param_type: Some("string".to_string()),
+            enum_values: Some(vec!["voice".to_string(), "sms".to_string()]),
+            ..Default::default()
+        };
+        assert_eq!(prompt_label(&choice, "channel"), "--channel (one of: voice, sms)");
+        assert_eq!(prompt_label(&MethodParameter::default(), "to"), "--to");
+    }
+
+    #[test]
+    fn test_prompt_label_shows_pattern_example_and_default() {
+        use crate::openapi::discovery::MethodParameter;
+        let sid = MethodParameter {
+            description: Some("The SID of the Message resource.".to_string()),
+            pattern: Some("^(SM|MM)[0-9a-fA-F]{32}$".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            prompt_label(&sid, "sid"),
+            "The SID of the Message resource (--sid, SM or MM followed by 32 hexadecimal characters)"
+        );
+        let to = MethodParameter {
+            example: Some(serde_json::json!("+14155552345")),
+            ..Default::default()
+        };
+        assert_eq!(prompt_label(&to, "to"), "--to (e.g. +14155552345)");
+        let size = MethodParameter {
+            documentation_default_value: Some(serde_json::json!(50)),
+            pattern: Some("^(a|b)+$".to_string()),
+            example: Some(serde_json::json!({"nested": true})),
+            ..Default::default()
+        };
+        assert_eq!(prompt_label(&size, "page_size"), "--page-size (default: 50)");
     }
 
     #[test]

@@ -249,6 +249,22 @@ impl BasicAuth {
         self.password = source;
         self
     }
+
+    /// The scheme has no username (`username: omit: true`): it is sent as
+    /// `""`, and only the password is collected and stored.
+    pub fn username_omitted(mut self) -> Self {
+        self.username = AuthCredentialSource::omitted();
+        self
+    }
+
+    /// The scheme has no password (`password: omit: true`), e.g. an API key
+    /// sent as the username: the password is sent as `""`, and only the
+    /// username is collected and stored — in the keyring, never as a profile's
+    /// plaintext `account`.
+    pub fn password_omitted(mut self) -> Self {
+        self.password = AuthCredentialSource::omitted();
+        self
+    }
 }
 
 impl AuthSchemeBuilder for BasicAuth {

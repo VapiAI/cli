@@ -41,18 +41,18 @@ pub fn generate_man(cmd: Command, bin_name: &str) -> std::io::Result<()> {
 
 /// Build the `man` subcommand definition. Registered at the root of the
 /// command tree so `<cli> man` works.
-pub fn man_command() -> Command {
+pub fn man_command(bin_name: &str) -> Command {
     Command::new("man")
         .about("Generate a man page (roff format)")
-        .after_help(
+        .after_help(format!(
             "EXAMPLES:\n    \
              # macOS / Linux (user-local)\n    \
-             <CLI> man > ~/.local/share/man/man1/<CLI>.1\n    \
+             {bin_name} man > ~/.local/share/man/man1/{bin_name}.1\n    \
              # System-wide (Linux)\n    \
-             <CLI> man | sudo tee /usr/local/share/man/man1/<CLI>.1\n    \
+             {bin_name} man | sudo tee /usr/local/share/man/man1/{bin_name}.1\n    \
              # View directly without installing\n    \
-             <CLI> man | groff -Tutf8 -man | less",
-        )
+             {bin_name} man | groff -Tutf8 -man | less"
+        ))
 }
 
 #[cfg(test)]
@@ -61,6 +61,13 @@ mod tests {
 
     fn args(slice: &[&str]) -> Vec<String> {
         slice.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn man_help_names_the_binary() {
+        let help = man_command("acme-cli").render_long_help().to_string();
+        assert!(help.contains("acme-cli man > ~/.local/share/man/man1/acme-cli.1"), "{help}");
+        assert!(!help.contains("<CLI>"), "{help}");
     }
 
     #[test]

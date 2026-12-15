@@ -305,8 +305,9 @@ impl CliExecutor {
     ///
     /// Note: The generated glue (FER-11028) typically sets the SDK's own
     /// `base_url` to the override, so this method acts as a safety net for
-    /// cases where the SDK was constructed without the override.
-    fn resolve_url(&self, mut url: reqwest::Url) -> reqwest::Url {
+    /// cases where the SDK was constructed without the override. Exposed
+    /// publicly so custom commands can report the exact URL sent on the wire.
+    pub fn resolve_url(&self, mut url: reqwest::Url) -> reqwest::Url {
         if let Some(ref override_base) = self.base_url_override {
             if let Ok(base) = reqwest::Url::parse(override_base) {
                 url.set_scheme(base.scheme()).ok();

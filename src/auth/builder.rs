@@ -289,6 +289,15 @@ fn provider_for_binding(
         SchemeBinding::PrefixedToken { source, prefix } => {
             token_provider(scheme_name, source, Some(prefix), declared)
         }
+        // An omitted half comes from the scheme's own `auth-schemes` entry,
+        // which overrides whatever the spec declares under that name — as
+        // the binding-level `BasicAuthProvider` it replaces always did.
+        SchemeBinding::Basic { username, password } if password.is_omitted() => Some(Arc::new(
+            BasicAuthProvider::username_only(scheme_name, username.clone()),
+        )),
+        SchemeBinding::Basic { username, password } if username.is_omitted() => Some(Arc::new(
+            BasicAuthProvider::password_only(scheme_name, password.clone()),
+        )),
         SchemeBinding::Basic { username, password } => match declared {
             Some(S::HttpBasic) | None => Some(Arc::new(BasicAuthProvider::new(
                 scheme_name,
@@ -715,6 +724,29 @@ mod tests {
             auth_header(r).as_deref(),
             Some("Basic YWxpY2U6aHVudGVyMg=="),
         );
+    }
+
+    #[tokio::test]
+    async fn omitted_half_basic_overrides_a_non_basic_spec_scheme() {
+        // `auth-schemes` declares `ApiKeyAuth` as username-only basic while
+        // the spec declares an apiKey header under the same name; the
+        // override wins, as the binding-level provider it replaced did.
+        let doc = doc_with_schemes(&[(
+            "ApiKeyAuth",
+            crate::openapi::discovery::SecurityScheme::ApiKeyHeader {
+                name: "X-Api-Key".to_string(),
+            },
+        )]);
+        let bindings = vec![(
+            "ApiKeyAuth".to_string(),
+            SchemeBinding::Basic {
+                username: AuthCredentialSource::literal("key"),
+                password: AuthCredentialSource::omitted(),
+            },
+        )];
+        let p = build_provider_from_doc(&doc, &bindings);
+        let r = p.apply(req(), &EndpointAuthMetadata::unspecified()).unwrap();
+        assert_eq!(auth_header(r).as_deref(), Some("Basic a2V5Og=="));
     }
 
     #[test]

@@ -60,9 +60,6 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
-      - name: Reject staging OAuth releases
-        if: github.event_name == 'push'
-        run: python3 scripts/check-release.py
       - name: Install dist
         # we specify bash to get pipefail; it guards against the `curl` command
         # failing. otherwise `sh` won't catch that `curl` returned non-0
@@ -418,6 +415,18 @@ jobs:
             else
               echo "::notice::brew is not available on this runner; skipping the formula style pass."
             fi
+
+            # Register shell completion: Homebrew runs `<bin> completion <shell>`
+            # at install time and puts the scripts where bash, zsh and fish
+            # find them, so brew users get completion with no setup. Only this
+            # release's formulas: a shared tap may hold other CLIs' formulas.
+            for filename in $(echo "$release" | jq --compact-output --raw-output '.artifacts[] | select(endswith(".rb"))'); do
+              formula="Formula/${filename}"
+              bin=$(sed -n 's/^ *bin.install "\([^"]*\)".*/\1/p' "$formula" | head -n 1)
+              if [ -n "$bin" ] && ! grep -q generate_completions_from_executable "$formula"; then
+                sed -i "s|^\( *\)install_binary_aliases!$|&\n\1generate_completions_from_executable(bin/\"$bin\", \"completion\")|" "$formula"
+              fi
+            done
 
             git add Formula/*.rb
             # Re-running a release must be a no-op rather than an

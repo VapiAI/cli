@@ -1242,14 +1242,19 @@ async fn build_http_request(
     }
 
     // Prefer JSON when the API supports content negotiation (some providers
-    // return XML otherwise). Only inject when the operation doesn't already
-    // set an Accept header.
+    // return XML otherwise), plus the other media types the operation's
+    // responses declare: gateways that validate Accept against the spec
+    // reject a request whose Accept matches none of them. Only inject when
+    // the operation doesn't already set an Accept header.
     if !input
         .header_params
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("accept"))
     {
-        request = request.header("Accept", "application/json");
+        request = request.header(
+            "Accept",
+            method.accept.as_deref().unwrap_or("application/json"),
+        );
     }
 
     // Send header parameters as HTTP headers
@@ -2227,6 +2232,61 @@ pub async fn execute_method(
     extra_headers: &[(String, String)],
     extra_global_params: &[crate::openapi::app::ResolvedGlobalParam],
 ) -> Result<Option<Value>, CliError> {
+    let mut success_status = None;
+    execute_method_with_status(
+        doc,
+        method,
+        params_json,
+        body_json,
+        auth_provider,
+        output_path,
+        upload,
+        binary_body_path,
+        multipart_parts,
+        dry_run,
+        pagination,
+        pipeline,
+        capture_output,
+        base_url_override,
+        http_config,
+        no_extract,
+        no_retry,
+        no_stream,
+        debug,
+        extra_headers,
+        extra_global_params,
+        &mut success_status,
+    )
+    .await
+}
+
+/// [`execute_method`], also reporting the status of the last successful
+/// HTTP response (`None` for a dry run or when no request succeeded).
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_method_with_status(
+    doc: &RestDescription,
+    method: &RestMethod,
+    params_json: Option<&str>,
+    body_json: Option<&str>,
+    auth_provider: &DynAuthProvider,
+    output_path: Option<&str>,
+    upload: Option<UploadSource<'_>>,
+    binary_body_path: Option<&str>,
+    multipart_parts: Option<Vec<MultipartPart>>,
+    dry_run: bool,
+    pagination: &PaginationConfig,
+    pipeline: &crate::formatter::OutputPipeline,
+    capture_output: bool,
+    base_url_override: Option<&str>,
+    http_config: &crate::http::HttpConfig,
+    no_extract: bool,
+    no_retry: bool,
+    no_stream: bool,
+    debug: bool,
+    extra_headers: &[(String, String)],
+    extra_global_params: &[crate::openapi::app::ResolvedGlobalParam],
+    success_status: &mut Option<reqwest::StatusCode>,
+) -> Result<Option<Value>, CliError> {
     let binary_flag = method
         .binary_request_body
         .as_ref()
@@ -2894,6 +2954,8 @@ pub async fn execute_method(
             break;
         }
 
+        *success_status = Some(status);
+
         let is_json =
             content_type.contains("application/json") || content_type.contains("text/json");
 
@@ -2972,6 +3034,47 @@ pub async fn execute_method(
     }
 
     Ok(None)
+}
+
+/// The one-line success confirmation for `method`, e.g.
+/// `✓ Send a message: 201 Created`, or `None` when it should stay silent.
+///
+/// Only a terminal user running a mutating operation in `table` output gets
+/// one. Scripts and agents (piped stdout, json, `--quiet`, non-terminal
+/// stderr) see no change.
+pub fn success_confirmation(
+    method: &RestMethod,
+    status: reqwest::StatusCode,
+    pipeline: &crate::formatter::OutputPipeline,
+) -> Option<String> {
+    use std::io::IsTerminal;
+    let shown = is_mutating(&method.http_method)
+        && !pipeline.quiet
+        && pipeline.format == crate::formatter::OutputFormat::Table
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal();
+    shown.then(|| format_success_confirmation(method.description.as_deref(), status))
+}
+
+fn is_mutating(http_method: &str) -> bool {
+    !matches!(
+        http_method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS"
+    )
+}
+
+fn format_success_confirmation(summary: Option<&str>, status: reqwest::StatusCode) -> String {
+    let code = match status.canonical_reason() {
+        Some(reason) => format!("{} {reason}", status.as_u16()),
+        None => status.as_u16().to_string(),
+    };
+    let summary = summary
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('\n') && s.chars().count() <= 80);
+    match summary {
+        Some(summary) => format!("✓ {}: {code}", summary.trim_end_matches('.')),
+        None => format!("✓ {code}"),
+    }
 }
 
 /// Format an HTTP version enum as a string (e.g. `HTTP/1.1`).
@@ -4468,7 +4571,175 @@ fn validate_non_body_param_type(
     if value.as_str() == Some("") {
         return Ok(());
     }
-    check_param_value_type(name, value, param, expected)
+    check_param_value_type(name, value, param, expected)?;
+    // Numeric bounds apply to a numeric parameter whatever form clap handed
+    // it in (`"5"` or `5`); a string parameter that looks numeric is not
+    // range-checked.
+    let parsed_number = match value {
+        Value::String(raw) if matches!(expected, "integer" | "number") => raw
+            .parse::<i64>()
+            .map(serde_json::Number::from)
+            .or_else(|_| raw.parse::<u64>().map(serde_json::Number::from))
+            .ok()
+            .or_else(|| raw.parse::<f64>().ok().and_then(serde_json::Number::from_f64))
+            .map(Value::Number),
+        _ => None,
+    };
+    let constraints = ValueConstraints {
+        pattern: param.pattern.as_deref(),
+        min_length: param.min_length,
+        max_length: param.max_length,
+        minimum: param.minimum,
+        maximum: param.maximum,
+        exclusive_minimum: None,
+        exclusive_maximum: None,
+    };
+    if let Some(violation) = constraints.violation(parsed_number.as_ref().unwrap_or(value)) {
+        let flag = crate::openapi::commands::resolve_param_flag_name(param, name)
+            .map(|f| format!("--{f}"))
+            .unwrap_or_else(|| format!("--params '{{\"{name}\": ...}}'"));
+        return Err(CliError::Validation(format!(
+            "Invalid value for {flag}: {violation}"
+        )));
+    }
+    Ok(())
+}
+
+/// The JSON Schema value keywords the validator enforces beyond type, enum
+/// and format: `pattern`, `minLength`/`maxLength` (strings only) and the
+/// numeric bounds (numbers only). Each keyword applies only to its own value
+/// kind, as in JSON Schema, so a bound never rejects a value of another type.
+struct ValueConstraints<'a> {
+    pattern: Option<&'a str>,
+    min_length: Option<u64>,
+    max_length: Option<u64>,
+    minimum: Option<f64>,
+    maximum: Option<f64>,
+    exclusive_minimum: Option<f64>,
+    exclusive_maximum: Option<f64>,
+}
+
+impl ValueConstraints<'_> {
+    /// The first violated keyword, described for a diagnostic.
+    fn violation(&self, value: &Value) -> Option<String> {
+        match value {
+            Value::String(s) => self.string_violation(s),
+            Value::Number(n) => self.number_violation(n),
+            _ => None,
+        }
+    }
+
+    fn string_violation(&self, s: &str) -> Option<String> {
+        if self.min_length.is_some() || self.max_length.is_some() {
+            // JSON Schema counts code points, not bytes.
+            let len = s.chars().count() as u64;
+            if let Some(min) = self.min_length.filter(|min| len < *min) {
+                return Some(format!(
+                    "'{s}' is {len} characters long, shorter than the minimum length of {min}"
+                ));
+            }
+            if let Some(max) = self.max_length.filter(|max| len > *max) {
+                return Some(format!(
+                    "'{s}' is {len} characters long, longer than the maximum length of {max}"
+                ));
+            }
+        }
+        let pattern = self.pattern?;
+        // A spec pattern is an ECMA-262 regex. One that uses syntax the
+        // `regex` crate lacks (lookaround, backreferences) cannot be checked
+        // here, so it is skipped rather than rejecting input the API accepts.
+        let re = regex::Regex::new(&ecma_pattern_to_rust(pattern)?).ok()?;
+        if re.is_match(s) {
+            None
+        } else {
+            Some(format!("'{s}' does not match the pattern {pattern}"))
+        }
+    }
+
+    fn number_violation(&self, n: &serde_json::Number) -> Option<String> {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let cmp = |bound: &f64| compare_to_bound(n, *bound);
+        if let Some(min) = self.minimum.filter(|min| cmp(min) == Some(Less)) {
+            return Some(format!("{n} is less than the minimum of {min}"));
+        }
+        if let Some(max) = self.maximum.filter(|max| cmp(max) == Some(Greater)) {
+            return Some(format!("{n} is greater than the maximum of {max}"));
+        }
+        if let Some(min) = self
+            .exclusive_minimum
+            .filter(|min| matches!(cmp(min), Some(Less | Equal)))
+        {
+            return Some(format!("{n} must be greater than {min}"));
+        }
+        if let Some(max) = self
+            .exclusive_maximum
+            .filter(|max| matches!(cmp(max), Some(Greater | Equal)))
+        {
+            return Some(format!("{n} must be less than {max}"));
+        }
+        None
+    }
+}
+
+/// Compares integers exactly against a whole-numbered bound: converting an
+/// integer past 2^53 to `f64` can round it onto (or past) the bound.
+fn compare_to_bound(n: &serde_json::Number, bound: f64) -> Option<std::cmp::Ordering> {
+    let exact = n
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| n.as_u64().map(i128::from));
+    match exact {
+        Some(i) if bound.fract() == 0.0 && bound.abs() < 1e38 => Some(i.cmp(&(bound as i128))),
+        _ => n.as_f64()?.partial_cmp(&bound),
+    }
+}
+
+/// Rewrites ECMA-262 `\d` / `\w` to their ASCII meaning; in the `regex`
+/// crate they also match non-ASCII digits and letters. Returns `None` for
+/// shorthands with no safe rewrite (word boundaries, `\D` / `\W` inside a
+/// class) so the pattern is skipped rather than misapplied.
+fn ecma_pattern_to_rust(pattern: &str) -> Option<String> {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    let mut in_class = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    out.push(c);
+                    break;
+                };
+                let rewrite = match (next, in_class) {
+                    ('d', false) => "[0-9]",
+                    ('D', false) => "[^0-9]",
+                    ('w', false) => "[A-Za-z0-9_]",
+                    ('W', false) => "[^A-Za-z0-9_]",
+                    ('d', true) => "0-9",
+                    ('w', true) => "A-Za-z0-9_",
+                    ('D' | 'W', true) | ('b' | 'B', _) => return None,
+                    _ => {
+                        out.push(c);
+                        out.push(next);
+                        continue;
+                    }
+                };
+                out.push_str(rewrite);
+            }
+            // A `[` inside an ECMA class is a literal; `regex` would read it
+            // as a nested class.
+            '[' if in_class => out.push_str("\\["),
+            '[' => {
+                in_class = true;
+                out.push(c);
+            }
+            ']' if in_class => {
+                in_class = false;
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 /// Type-check one already-unwrapped value against `expected`.
@@ -4639,6 +4910,42 @@ fn validate_value(
         return;
     }
 
+    // A typeless `allOf` wrapping scalars (`allOf: [{$ref: StoreId}]` plus a
+    // description) is that scalar, not an object: check each branch, then
+    // the wrapper's own constraints and enum.
+    let scalar_all_of = schema.schema_type.is_none()
+        && schema.properties.is_empty()
+        && is_scalar_all_of(&schema.all_of, doc);
+    if scalar_all_of {
+        let before = errors.len();
+        for branch in &schema.all_of {
+            validate_property(value, branch, doc, path, errors);
+        }
+        if errors.len() > before {
+            return;
+        }
+        let constraints = ValueConstraints {
+            pattern: schema.pattern.as_deref(),
+            min_length: schema.min_length,
+            max_length: schema.max_length,
+            minimum: schema.minimum,
+            maximum: schema.maximum,
+            exclusive_minimum: schema.exclusive_minimum,
+            exclusive_maximum: schema.exclusive_maximum,
+        };
+        if let Some(violation) = constraints.violation(value) {
+            errors.push(format!("{path}: {violation}"));
+        }
+        if let (Some(members), Value::String(raw)) = (&schema.enum_values, value) {
+            if !members.iter().any(|member| member == raw) {
+                errors.push(format!(
+                    "{path}: Value '{raw}' is not a valid enum member. Valid options: {members:?}"
+                ));
+            }
+        }
+        return;
+    }
+
     // Enter the object branch on a standard object schema *or* an
     // `allOf`-only root (no `type:` declared but composition branches
     // contribute the property set). See ADR-0004.
@@ -4689,6 +4996,20 @@ fn validate_value(
         if !is_plausible_email(s) {
             errors.push(format!("{path}: '{s}' is not a valid email address"));
         }
+    }
+    // A `$ref`'d scalar's `pattern` / length / numeric bounds, checked as in
+    // `validate_property`.
+    let constraints = ValueConstraints {
+        pattern: schema.pattern.as_deref(),
+        min_length: schema.min_length,
+        max_length: schema.max_length,
+        minimum: schema.minimum,
+        maximum: schema.maximum,
+        exclusive_minimum: schema.exclusive_minimum,
+        exclusive_maximum: schema.exclusive_maximum,
+    };
+    if let Some(violation) = constraints.violation(value) {
+        errors.push(format!("{path}: {violation}"));
     }
     // A `$ref`'d enum component. `validate_property` checks `enum_values` on an
     // inline property (step 5), but a property that reaches its enum through a
@@ -4827,6 +5148,63 @@ fn walk_all_of_for_validate(
     // Inline `JsonSchemaProperty` branches have no `required` (the IR
     // doesn't carry it at this layer). Branch-level required from inline
     // composition is a known gap; see ADR-0004 § Consequences.
+}
+
+/// True when an `allOf` composes scalars only: at least one branch resolves to
+/// a non-object `type:` and none contributes object structure. Branches with
+/// no type, `$ref` or composition (`{description: ...}`) are neutral.
+/// OpenAPI 3.0 forbids siblings next to `$ref`, so `allOf: [{$ref: Id}]` is
+/// how a spec attaches a description to a scalar component; treating that as
+/// an object rejected every value with "Expected object".
+fn is_scalar_all_of(
+    branches: &[crate::openapi::discovery::JsonSchemaProperty],
+    doc: &RestDescription,
+) -> bool {
+    fn shape(
+        branch: &crate::openapi::discovery::JsonSchemaProperty,
+        doc: &RestDescription,
+        depth: u8,
+    ) -> Option<bool> {
+        if depth >= 8 {
+            return None;
+        }
+        if let Some(ref_name) = &branch.schema_ref {
+            let schema = resolve_schema_chain(ref_name, doc)?;
+            if !schema.properties.is_empty()
+                || !schema.one_of.is_empty()
+                || !schema.any_of.is_empty()
+            {
+                return None;
+            }
+            return match schema.schema_type.as_deref() {
+                Some("object") => None,
+                Some(_) => Some(true),
+                None => all_of_shape(&schema.all_of, doc, depth + 1),
+            };
+        }
+        if !branch.properties.is_empty() || !branch.one_of.is_empty() || !branch.any_of.is_empty() {
+            return None;
+        }
+        match branch.prop_type.as_deref() {
+            Some("object") => None,
+            Some(_) => Some(true),
+            None if branch.all_of.is_empty() => Some(false),
+            None => all_of_shape(&branch.all_of, doc, depth + 1),
+        }
+    }
+    // `Some(true)`: scalar; `Some(false)`: neutral; `None`: object or unknown.
+    fn all_of_shape(
+        branches: &[crate::openapi::discovery::JsonSchemaProperty],
+        doc: &RestDescription,
+        depth: u8,
+    ) -> Option<bool> {
+        let mut scalar = false;
+        for branch in branches {
+            scalar |= shape(branch, doc, depth)?;
+        }
+        Some(scalar)
+    }
+    all_of_shape(branches, doc, 0) == Some(true)
 }
 
 /// True when any composition branch is a null sentinel — the validator's
@@ -4970,6 +5348,17 @@ fn validate_property(
         }
     }
 
+    // 1c. A typeless `allOf` wrapping scalars is that scalar; see
+    // `is_scalar_all_of`. Every branch must hold, so each is checked.
+    let scalar_all_of = prop_schema.prop_type.is_none()
+        && prop_schema.properties.is_empty()
+        && is_scalar_all_of(&prop_schema.all_of, doc);
+    if scalar_all_of {
+        for branch in &prop_schema.all_of {
+            validate_property(value, branch, doc, path, errors);
+        }
+    }
+
     // 2. Type checking
     if let Some(expected_type) = &prop_schema.prop_type {
         if !check_json_type(value, expected_type, path, errors) {
@@ -4984,6 +5373,20 @@ fn validate_property(
         if !is_plausible_email(s) {
             errors.push(format!("{path}: '{s}' is not a valid email address"));
         }
+    }
+
+    // 2c. `pattern`, `minLength`/`maxLength` and numeric bounds.
+    let constraints = ValueConstraints {
+        pattern: prop_schema.pattern.as_deref(),
+        min_length: prop_schema.min_length,
+        max_length: prop_schema.max_length,
+        minimum: prop_schema.minimum,
+        maximum: prop_schema.maximum,
+        exclusive_minimum: prop_schema.exclusive_minimum,
+        exclusive_maximum: prop_schema.exclusive_maximum,
+    };
+    if let Some(violation) = constraints.violation(value) {
+        errors.push(format!("{path}: {violation}"));
     }
 
     // 3. Array items validation
@@ -5006,7 +5409,7 @@ fn validate_property(
     // validation entirely even though the flag layer correctly flattens
     // it — caught by Devin's review on PR #124. The parser-side mirror
     // of this condition lives at `flatten_body_params_prefix`.
-    let has_all_of = !prop_schema.all_of.is_empty();
+    let has_all_of = !prop_schema.all_of.is_empty() && !scalar_all_of;
     if has_all_of
         || (prop_schema.prop_type.as_deref() == Some("object")
             && !prop_schema.properties.is_empty())
@@ -5473,6 +5876,38 @@ mod tests {
         JsonSchema, JsonSchemaProperty, MethodParameter, RestDescription, RestMethod,
     };
     use serde_json::json;
+
+    #[test]
+    fn success_confirmation_uses_summary_and_status() {
+        let created = reqwest::StatusCode::CREATED;
+        assert_eq!(
+            format_success_confirmation(Some("Send a message."), created),
+            "✓ Send a message: 201 Created"
+        );
+        assert_eq!(
+            format_success_confirmation(None, reqwest::StatusCode::NO_CONTENT),
+            "✓ 204 No Content"
+        );
+        assert_eq!(
+            format_success_confirmation(Some("line one\nline two"), created),
+            "✓ 201 Created",
+            "multi-line descriptions are not summaries"
+        );
+        assert_eq!(
+            format_success_confirmation(Some(&"x".repeat(81)), created),
+            "✓ 201 Created"
+        );
+    }
+
+    #[test]
+    fn success_confirmation_only_for_mutating_methods() {
+        for m in ["POST", "put", "PATCH", "DELETE"] {
+            assert!(is_mutating(m), "{m}");
+        }
+        for m in ["GET", "head", "OPTIONS"] {
+            assert!(!is_mutating(m), "{m}");
+        }
+    }
 
     // ---------------------------------------------------------------
     // Retry helpers (`x-fern-retries`)
@@ -6592,6 +7027,46 @@ mod tests {
             built.headers().get("Accept").map(|v| v.to_str().unwrap()),
             Some("application/json"),
             "Default Accept prefers JSON for content negotiation"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_default_accept_uses_declared_response_media_types() {
+        let client = reqwest::Client::new();
+        let method = RestMethod {
+            http_method: "DELETE".to_string(),
+            path: "keys/SK1".to_string(),
+            accept: Some("application/json, application/problem+json;q=0.9".to_string()),
+            ..Default::default()
+        };
+        let input = ExecutionInput {
+            full_url: "https://example.com/keys/SK1".to_string(),
+            body: None,
+            query_params: Vec::new(),
+            header_params: Vec::new(),
+            is_upload: false,
+        };
+
+        let request = build_http_request(
+            &client,
+            &method,
+            &input,
+            &crate::auth::no_auth_provider(),
+            &EndpointAuthMetadata::unspecified(),
+            &PageState::Cursor(None),
+            0,
+            &None,
+            None,
+            &None,
+            &PaginationConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        let built = request.build().unwrap();
+        assert_eq!(
+            built.headers().get("Accept").map(|v| v.to_str().unwrap()),
+            Some("application/json, application/problem+json;q=0.9"),
         );
     }
 
@@ -14356,5 +14831,298 @@ mod email_format_tests {
         assert!(errors.is_empty(), "{errors:?}");
         validate_value(&Value::String("nope".into()), "Email", &doc, "from", &mut errors);
         assert_eq!(errors, vec!["from: 'nope' is not a valid email address"]);
+    }
+
+    #[test]
+    fn validate_property_enforces_pattern_and_length() {
+        let prop: crate::openapi::discovery::JsonSchemaProperty = serde_json::from_value(json!({
+            "type": "string",
+            "minLength": 34,
+            "maxLength": 34,
+            "pattern": "^AP[0-9a-fA-F]{32}$"
+        }))
+        .unwrap();
+        let doc = RestDescription::default();
+        let mut errors = Vec::new();
+        let good = Value::String(format!("AP{}", "a".repeat(32)));
+        validate_property(&good, &prop, &doc, "applicationSid", &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        validate_property(&json!("XX"), &prop, &doc, "applicationSid", &mut errors);
+        assert_eq!(
+            errors,
+            vec![
+                "applicationSid: 'XX' is 2 characters long, shorter than the minimum length of 34"
+            ]
+        );
+        errors.clear();
+
+        let wrong_prefix = format!("MG{}", "a".repeat(32));
+        let value = Value::String(wrong_prefix.clone());
+        validate_property(&value, &prop, &doc, "applicationSid", &mut errors);
+        assert_eq!(
+            errors,
+            vec![format!(
+                "applicationSid: '{wrong_prefix}' does not match the pattern ^AP[0-9a-fA-F]{{32}}$"
+            )]
+        );
+    }
+
+    #[test]
+    fn validate_property_length_counts_code_points() {
+        let prop: crate::openapi::discovery::JsonSchemaProperty =
+            serde_json::from_value(json!({"type": "string", "maxLength": 2})).unwrap();
+        let mut errors = Vec::new();
+        let doc = RestDescription::default();
+        validate_property(&json!("éé"), &prop, &doc, "x", &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn validate_property_skips_pattern_the_regex_crate_cannot_compile() {
+        // Lookahead is valid ECMA-262 but unsupported by `regex`; the value is
+        // accepted rather than rejected on a pattern we cannot evaluate.
+        let prop: crate::openapi::discovery::JsonSchemaProperty =
+            serde_json::from_value(json!({"type": "string", "pattern": "^(?=a).*$"})).unwrap();
+        let mut errors = Vec::new();
+        let doc = RestDescription::default();
+        validate_property(&json!("zzz"), &prop, &doc, "x", &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn validate_property_pattern_shorthands_are_ascii_like_ecma() {
+        let doc = RestDescription::default();
+        let check = |pattern: &str, value: &str| {
+            let prop: crate::openapi::discovery::JsonSchemaProperty =
+                serde_json::from_value(json!({"type": "string", "pattern": pattern})).unwrap();
+            let mut errors = Vec::new();
+            validate_property(&json!(value), &prop, &doc, "x", &mut errors);
+            errors.is_empty()
+        };
+        assert!(check(r"^\W+$", "é"));
+        assert!(!check(r"^\w+$", "é"));
+        assert!(!check(r"^[\w-]+$", "é"));
+        assert!(check(r"^[\w-]+$", "a_b-1"));
+        assert!(check(r"^\d+$", "123"));
+        assert!(!check(r"^\d+$", "١٢٣"));
+        assert!(check(r"^[[a]+$", "[a"));
+        // No safe rewrite for an ASCII word boundary: skipped, not rejected.
+        assert!(check(r"^\bx", "zzz"));
+    }
+
+    #[test]
+    fn validate_property_compares_large_integers_exactly() {
+        let prop: crate::openapi::discovery::JsonSchemaProperty = serde_json::from_value(
+            json!({"type": "integer", "exclusiveMinimum": 9007199254740992u64}),
+        )
+        .unwrap();
+        let doc = RestDescription::default();
+        let mut errors = Vec::new();
+        validate_property(&json!(9007199254740993u64), &prop, &doc, "n", &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        validate_property(&json!(9007199254740992u64), &prop, &doc, "n", &mut errors);
+        assert_eq!(
+            errors,
+            vec!["n: 9007199254740992 must be greater than 9007199254740992"]
+        );
+    }
+
+    #[test]
+    fn validate_property_enforces_numeric_bounds() {
+        let prop: crate::openapi::discovery::JsonSchemaProperty = serde_json::from_value(json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 14400,
+        }))
+        .unwrap();
+        let doc = RestDescription::default();
+        let mut errors = Vec::new();
+        for good in [json!(1), json!(14400)] {
+            validate_property(&good, &prop, &doc, "validityPeriod", &mut errors);
+        }
+        assert!(errors.is_empty(), "{errors:?}");
+        validate_property(&json!(0), &prop, &doc, "validityPeriod", &mut errors);
+        validate_property(&json!(14401), &prop, &doc, "validityPeriod", &mut errors);
+        assert_eq!(
+            errors,
+            vec![
+                "validityPeriod: 0 is less than the minimum of 1",
+                "validityPeriod: 14401 is greater than the maximum of 14400",
+            ]
+        );
+
+        let exclusive: crate::openapi::discovery::JsonSchemaProperty =
+            serde_json::from_value(json!({"type": "number", "exclusiveMinimum": 0.0})).unwrap();
+        errors.clear();
+        validate_property(&json!(0), &exclusive, &doc, "price", &mut errors);
+        assert_eq!(errors, vec!["price: 0 must be greater than 0"]);
+    }
+
+    #[test]
+    fn validate_value_enforces_referenced_pattern() {
+        let schemas = HashMap::from([(
+            "MessageSid".to_string(),
+            crate::openapi::discovery::JsonSchema {
+                schema_type: Some("string".to_string()),
+                pattern: Some("^SM[0-9a-f]{32}$".to_string()),
+                ..Default::default()
+            },
+        )]);
+        let doc = RestDescription { schemas, ..Default::default() };
+        let mut errors = Vec::new();
+        validate_value(&json!("nope"), "MessageSid", &doc, "sid", &mut errors);
+        assert_eq!(errors, vec!["sid: 'nope' does not match the pattern ^SM[0-9a-f]{32}$"]);
+    }
+
+    #[test]
+    fn non_body_param_constraints_are_validated_locally() {
+        let sid_param = MethodParameter {
+            param_type: Some("string".to_string()),
+            location: Some("path".to_string()),
+            pattern: Some("^SM[0-9a-f]{32}$".to_string()),
+            min_length: Some(34),
+            max_length: Some(34),
+            ..Default::default()
+        };
+        let good = Value::String(format!("SM{}", "0".repeat(32)));
+        validate_non_body_param_type("sid", &good, Some(&sid_param)).unwrap();
+        let err = validate_non_body_param_type("sid", &json!("XX"), Some(&sid_param)).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("--sid"), "names the flag: {msg}");
+        assert!(msg.contains("minimum length of 34"), "{msg}");
+        // An empty value still goes out unchecked, as before.
+        validate_non_body_param_type("sid", &json!(""), Some(&sid_param)).unwrap();
+
+        let page_size = MethodParameter {
+            param_type: Some("integer".to_string()),
+            location: Some("query".to_string()),
+            minimum: Some(1.0),
+            maximum: Some(1000.0),
+            ..Default::default()
+        };
+        for good in [json!("1"), json!(1000)] {
+            validate_non_body_param_type("pageSize", &good, Some(&page_size))
+                .unwrap_or_else(|e| panic!("{good} should be accepted: {e}"));
+        }
+        for bad in [json!("0"), json!(1001)] {
+            let err = validate_non_body_param_type("pageSize", &bad, Some(&page_size))
+                .expect_err("out of range must be rejected");
+            let msg = format!("{err}");
+            assert!(msg.contains("--page-size"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn typeless_all_of_over_a_scalar_validates_as_that_scalar() {
+        use crate::openapi::discovery::{JsonSchema, JsonSchemaProperty, RestDescription};
+        use serde_json::json;
+        use std::collections::HashMap;
+        let scalar = |prop_type: &str| JsonSchema {
+            schema_type: Some(prop_type.to_string()),
+            pattern: Some("^mem_store_".to_string()),
+            ..Default::default()
+        };
+        let wrap = |name: &str| JsonSchema {
+            description: Some("wrapper".to_string()),
+            max_length: Some(20),
+            all_of: vec![JsonSchemaProperty {
+                schema_ref: Some(name.to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut properties = HashMap::new();
+        properties.insert(
+            "storeId".to_string(),
+            JsonSchemaProperty {
+                schema_ref: Some("ComputedTraitStoreId".to_string()),
+                ..Default::default()
+            },
+        );
+        properties.insert(
+            "inlineStoreId".to_string(),
+            JsonSchemaProperty {
+                description: Some("inline wrapper".to_string()),
+                all_of: vec![JsonSchemaProperty {
+                    schema_ref: Some("StoreId".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        properties.insert(
+            "owner".to_string(),
+            JsonSchemaProperty {
+                schema_ref: Some("OwnerRef".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut owner_props = HashMap::new();
+        owner_props.insert(
+            "id".to_string(),
+            JsonSchemaProperty {
+                prop_type: Some("string".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut schemas = HashMap::new();
+        schemas.insert("StoreId".to_string(), scalar("string"));
+        schemas.insert("ComputedTraitStoreId".to_string(), wrap("StoreId"));
+        schemas.insert(
+            "Owner".to_string(),
+            JsonSchema {
+                schema_type: Some("object".to_string()),
+                properties: owner_props,
+                ..Default::default()
+            },
+        );
+        schemas.insert("OwnerRef".to_string(), wrap("Owner"));
+        schemas.insert(
+            "Body".to_string(),
+            JsonSchema {
+                schema_type: Some("object".to_string()),
+                properties,
+                ..Default::default()
+            },
+        );
+        let doc = RestDescription {
+            schemas,
+            ..Default::default()
+        };
+
+        let ok = json!({ "storeId": "mem_store_1", "inlineStoreId": "mem_store_2" });
+        assert!(validate_body_against_schema(&ok, "Body", &doc).is_ok());
+
+        let err = validate_body_against_schema(&json!({ "storeId": 7 }), "Body", &doc)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("storeId: Expected type 'string', found integer"),
+            "{err}"
+        );
+
+        let err = validate_body_against_schema(&json!({ "inlineStoreId": "bogus" }), "Body", &doc)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("inlineStoreId"),
+            "the wrapped pattern still applies: {err}"
+        );
+
+        let err = validate_body_against_schema(
+            &json!({ "storeId": "mem_store_too_long_for_the_wrapper" }),
+            "Body",
+            &doc,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("storeId"), "the wrapper's own maxLength applies: {err}");
+
+        // An `allOf` over an object component still demands an object.
+        let err = validate_body_against_schema(&json!({ "owner": "x" }), "Body", &doc)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("owner: Expected object"), "{err}");
     }
 }

@@ -236,7 +236,12 @@ fn unknown_name_error(
 /// convenience `--<name>` flag on `create`, so a spec that declares
 /// `region` / `edge` yields `profiles create au --region au1 --edge sydney`
 /// rather than the generic-but-clunky `--server-var region=au1`.
-pub fn build_profiles_command(config: &ProfilesConfig, vocabulary: &Vocabulary) -> Command {
+pub fn build_profiles_command(
+    config: &ProfilesConfig,
+    vocabulary: &Vocabulary,
+    cli_name: &str,
+) -> Command {
+    let env_prefix = crate::text::env_var_prefix(cli_name);
     let create = Command::new("create")
         .about("Create or update a named profile")
         .long_about(
@@ -263,6 +268,7 @@ pub fn build_profiles_command(config: &ProfilesConfig, vocabulary: &Vocabulary) 
             Arg::new("parent")
                 .long("parent")
                 .value_name("PROFILE")
+                .add(crate::completions::profile_candidates(cli_name))
                 .help(
                     "Inherit credential, server variables, base URL, and parameter \
                      defaults from another profile (output format is not inherited)",
@@ -307,11 +313,11 @@ pub fn build_profiles_command(config: &ProfilesConfig, vocabulary: &Vocabulary) 
                 .long("retries")
                 .value_name("N")
                 .value_parser(clap::value_parser!(u32))
-                .help(
+                .help(format!(
                     "Additional retry attempts for requests made under this profile \
-                     (0 disables retries here). Overrides the API default; an explicit \
-                     --retries flag or retry environment variable still wins.",
-                ),
+                     (0 disables retries here). Overrides the command's default retries; \
+                     an explicit --retries or {env_prefix}_RETRIES on the command still wins."
+                )),
         )
         .arg(
             Arg::new("default-format")
@@ -408,15 +414,15 @@ pub fn build_profiles_command(config: &ProfilesConfig, vocabulary: &Vocabulary) 
 
     Command::new(config.command_name.clone())
         .about("Manage named profiles (credentials, parameter defaults, regions)")
-        .long_about(
+        .long_about(format!(
             "A profile is a named bundle of request context resolved once per \
              invocation. Select one for a single command with `--profile <name>` \
-             (`-p`), for a shell with the profile environment variable, or \
+             (`-p`), for a shell with the {env_prefix}_PROFILE environment variable, or \
              persistently with `profiles use <name>`.\n\n\
              Precedence per value is: explicit flag, then the selected profile, \
              then environment variable, then the spec's own default. Environment \
-             variables fill in only what the selected profile leaves unset.",
-        )
+             variables fill in only what the selected profile leaves unset."
+        ))
         .arg_required_else_help(true)
         .subcommand(create)
         .subcommand(
@@ -431,6 +437,7 @@ pub fn build_profiles_command(config: &ProfilesConfig, vocabulary: &Vocabulary) 
                     Arg::new("name")
                         .required(true)
                         .value_name("NAME")
+                        .add(crate::completions::profile_candidates(cli_name))
                         .help("Profile to activate, or `-` to clear the active profile"),
                 ),
         )
@@ -440,10 +447,11 @@ pub fn build_profiles_command(config: &ProfilesConfig, vocabulary: &Vocabulary) 
                 .arg(
                     Arg::new("name")
                         .value_name("NAME")
-                        .help(
+                        .add(crate::completions::profile_candidates(cli_name))
+                        .help(format!(
                             "Profile to inspect. Defaults to the one this invocation \
-                             would use (--profile, the profile environment variable, or the active one).",
-                        ),
+                             would use (--profile, {env_prefix}_PROFILE, or the active one)."
+                        )),
                 ),
         )
         .subcommand(
@@ -452,6 +460,7 @@ pub fn build_profiles_command(config: &ProfilesConfig, vocabulary: &Vocabulary) 
                 .arg(
                     Arg::new("name")
                         .value_name("NAME")
+                        .add(crate::completions::profile_candidates(cli_name))
                         .required(true)
                         .help("Profile to modify; asks before creating it if it does not exist"),
                 )
@@ -467,15 +476,15 @@ pub fn build_profiles_command(config: &ProfilesConfig, vocabulary: &Vocabulary) 
                         .value_name("KEY=VALUE")
                         .required(true)
                         .num_args(1..)
-                        .help(
+                        .help(format!(
                             "One or more assignments. KEY may be an environment variable \
                              this CLI reads (a credential, or a setting such as \
-                             the retry setting) or an API parameter name. Credentials go to \
-                             the keyring; everything else to profiles.toml.",
-                        ),
+                             {env_prefix}_RETRIES) or an API parameter name. Credentials go to \
+                             the keyring; everything else to profiles.toml."
+                        )),
                 ),
         )
-        .subcommand(build_remove_command(config))
+        .subcommand(build_remove_command(config, cli_name))
         .subcommand(
             Command::new("current").about("Show the profile this invocation would use, and why"),
         )
@@ -512,7 +521,7 @@ fn server_variable_hint(vocabulary: &Vocabulary) -> Option<String> {
 /// `profiles remove`, with `--revoke` only when the generator named an
 /// operation for it. Registering the flag unconditionally would advertise a
 /// capability the binary does not have.
-fn build_remove_command(config: &ProfilesConfig) -> Command {
+fn build_remove_command(config: &ProfilesConfig, cli_name: &str) -> Command {
     let remove = Command::new("remove")
         .visible_alias("rm")
         .about("Delete a profile and its stored credentials")
@@ -520,6 +529,7 @@ fn build_remove_command(config: &ProfilesConfig) -> Command {
             Arg::new("name")
                 .required(true)
                 .value_name("NAME")
+                .add(crate::completions::profile_candidates(cli_name))
                 .help("Profile to delete"),
         )
         .arg(
@@ -663,9 +673,17 @@ async fn handle_create(
         )));
     }
     let mut provision = provision;
+    let shapes = credential_shapes(ctx);
+    let mut typed_key = false;
     let typed = if guided_create_applies(matches, ctx) {
-        let typed = prompt_guided_credential(matches, ctx)?;
-        if ctx.provision.is_some() {
+        let typed = prompt_guided_credential(matches, ctx, shapes.as_ref())?;
+        // A typed key is already the credential the operation would mint;
+        // offering to create another one is the wrong question.
+        typed_key = shapes.as_ref().is_some_and(|shapes| shapes.is_key(&typed));
+        // An OAuth client authenticates by exchanging itself for tokens, so
+        // an API key minted beside it would be a second, unrelated credential.
+        let typed_oauth = oauth_schemes(ctx).contains(&typed.scheme.as_str());
+        if ctx.provision.is_some() && !typed_key && !typed_oauth {
             provision = confirm_default_yes(
                 "Create an API key for this profile?",
                 &mut std::io::stdin().lock(),
@@ -786,6 +804,23 @@ async fn handle_create(
     if let (Some(typed), Some(op)) = (&typed, &ctx.provision) {
         // `--set` wins over a value copied from the typed credential.
         for (parameter, field) in &op.profile_parameters {
+            if typed_key && shapes.as_ref().is_some_and(|s| &s.field == field) {
+                // The field holds a key, not the account it would copy:
+                // ask for the account instead.
+                if !entry.parameters.contains_key(parameter) {
+                    let patterns: Vec<(String, &regex::Regex)> = shapes
+                        .as_ref()
+                        .and_then(|s| s.account.as_ref())
+                        .filter(|(account, _)| account == parameter)
+                        .map(|(_, pattern)| vec![(String::new(), pattern)])
+                        .unwrap_or_default();
+                    // Named after the parameter, not the field: the field's
+                    // label describes the key just typed (e.g. "Api Key").
+                    let value = prompt_matching(&humanize_identifier(parameter), false, &patterns)?;
+                    entry.parameters.insert(parameter.clone(), value);
+                }
+                continue;
+            }
             if let Some((_, value)) = typed.fields.iter().find(|(f, _)| f == field) {
                 entry
                     .parameters
@@ -860,11 +895,11 @@ async fn handle_create(
         );
     }
     if let (Some(typed), false) = (&typed, provision) {
-        let account = super::keyring_account_for(
-            &typed.scheme,
-            resolved.credential.as_deref().unwrap_or(&name),
-        );
-        active_store().set(ctx.cli_name, &account, &typed.stored()?)?;
+        let slot = resolved.credential.as_deref().unwrap_or(&name);
+        let account = super::keyring_account_for(&typed.scheme, slot);
+        let stored = typed.stored()?;
+        active_store().set(ctx.cli_name, &account, &stored)?;
+        store.record_credential(slot, &typed.scheme, &stored);
         let _ = writeln!(
             stderr,
             "{}",
@@ -1143,21 +1178,15 @@ fn handle_list<W: Write>(
             row.insert("parent".into(), parent.clone().into());
         }
         if let Some(resolved) = &resolved {
-            // The identifier, when we can read it — that is the question a
-            // listing should answer. A profile authenticates as one thing:
-            // the stored basic-auth username (see `stored_account`) or, for
-            // an OAuth grant, its client id. One column, whichever applies;
-            // `show` spells out which is which.
-            let account = resolved
-                .credential
-                .as_ref()
-                .and_then(|credential| {
-                    stored_account(ctx, store, credential)
-                        .or_else(|| stored_oauth_client_id(ctx, store, credential))
-                })
-                .or_else(|| resolved.oauth_client_id.clone());
-            if let Some(account) = account {
-                row.insert("account".into(), account.into());
+            // What the profile authenticates as, when we can read it — that
+            // is the question a listing should answer. One identifier column
+            // (the basic-auth username or the OAuth client id) plus the kind
+            // of credential it names.
+            let listed = listed_credential(ctx, store, resolved);
+            let account = listed_account(ctx, resolved, listed.as_ref());
+            if let Some((auth_type, auth_id)) = listed {
+                row.insert("auth_type".into(), auth_type.into());
+                row.insert("auth_id".into(), auth_id.into());
             }
             if let Some(credential) = &resolved.credential {
                 // The *slot* only when it is not this profile's own. Emitting
@@ -1169,6 +1198,16 @@ fn handle_list<W: Write>(
                 }
             }
             insert_settings(&mut row, resolved);
+            if let Some((parameter, account)) = account {
+                // Shown once, as ACCOUNT, rather than again as its parameter.
+                if let Some(serde_json::Value::Object(parameters)) = row.get_mut("parameters") {
+                    parameters.remove(&parameter);
+                    if parameters.is_empty() {
+                        row.remove("parameters");
+                    }
+                }
+                row.insert("account".into(), account.into());
+            }
         } else {
             // A profile whose parent chain is broken still has to appear —
             // otherwise the user cannot see the entry they need to fix.
@@ -1222,6 +1261,14 @@ fn handle_list<W: Write>(
 /// shows `ACCOUNT-SID REGION EDGE` and a plain one shows nothing between the
 /// two fixed columns. Nothing here is provider-specific.
 fn render_profiles_table(rows: &[serde_json::Value]) -> String {
+    render_profiles_table_styled(rows, crate::table_layout::TableStyle::detect())
+}
+
+fn render_profiles_table_styled(
+    rows: &[serde_json::Value],
+    style: crate::table_layout::TableStyle,
+) -> String {
+    use crate::table_layout::{fit, one_line, truncate, ColumnFit};
     const FIRST: &str = "profile";
     const LAST: &str = "active";
 
@@ -1232,6 +1279,8 @@ fn render_profiles_table(rows: &[serde_json::Value]) -> String {
     // between them, so the layout is deterministic and reads identifier-first.
     const EARLY: &[&str] = &[
         "account",
+        "auth_type",
+        "auth_id",
         "variables",
         "credentials_from",
         "parent",
@@ -1282,14 +1331,14 @@ fn render_profiles_table(rows: &[serde_json::Value]) -> String {
                 .map(|c| {
                     flat.iter()
                         .find(|(k, _)| k == c)
-                        .map(|(_, v)| v.clone())
+                        .map(|(_, v)| one_line(v))
                         .unwrap_or_default()
                 })
                 .collect()
         })
         .collect();
 
-    let widths: Vec<usize> = columns
+    let natural: Vec<usize> = columns
         .iter()
         .enumerate()
         .map(|(i, _)| {
@@ -1301,12 +1350,39 @@ fn render_profiles_table(rows: &[serde_json::Value]) -> String {
                 .unwrap_or(0)
         })
         .collect();
+    // On a terminal, keep `profile` and `active`, then the columns in order;
+    // the prose columns at the end are shortened or hidden first.
+    let widths: Vec<Option<usize>> = match style.width {
+        Some(available) => {
+            let last = columns.len() - 1;
+            let fits: Vec<ColumnFit> = natural
+                .iter()
+                .enumerate()
+                .map(|(i, w)| {
+                    let rank = match i {
+                        0 => 0,
+                        i if i == last => 1,
+                        i => i + 1,
+                    };
+                    let mut fit = ColumnFit::shrinkable(*w, header[i].chars().count(), rank);
+                    // Credential identifiers are never shortened.
+                    if matches!(columns[i].as_str(), "account" | "auth_id" | "credentials_from") {
+                        fit.min = *w;
+                    }
+                    fit
+                })
+                .collect();
+            fit(&fits, available)
+        }
+        None => natural.into_iter().map(Some).collect(),
+    };
+    let shown = widths.iter().filter(|w| w.is_some()).count();
 
     let line = |values: &[String]| {
         values
             .iter()
-            .enumerate()
-            .map(|(i, v)| format!("{v:<width$}", width = widths[i]))
+            .zip(&widths)
+            .filter_map(|(v, w)| w.map(|w| format!("{:<w$}", truncate(v, w))))
             .collect::<Vec<_>>()
             .join("  ")
             .trim_end()
@@ -1314,8 +1390,15 @@ fn render_profiles_table(rows: &[serde_json::Value]) -> String {
     };
 
     let mut out = String::new();
-    out.push_str(&line(&header));
+    out.push_str(&style.header(&line(&header)));
     out.push('\n');
+    if shown < columns.len() {
+        crate::table_layout::print_note(&crate::table_layout::hidden_note(
+            shown,
+            columns.len(),
+            "Use --format json to see every field.",
+        ));
+    }
     for row in &cells {
         out.push_str(&line(row));
         out.push('\n');
@@ -1424,6 +1507,44 @@ fn insert_map(
 /// is omitted.
 fn stored_account(ctx: &ProfilesContext<'_>, store: &ProfileStore, credential: &str) -> Option<String> {
     recorded_field(store, credential, basic_schemes(ctx), |identity| identity.account.clone())
+}
+
+/// The `AUTH_TYPE` and `AUTH_ID` cells of a `profiles list` row: the stored
+/// basic-auth username, or else the OAuth client id. A username shaped like a
+/// key the provisioning operation mints is an `api-key`; any other is `basic`.
+fn listed_credential(
+    ctx: &ProfilesContext<'_>,
+    store: &ProfileStore,
+    profile: &store::ResolvedProfile,
+) -> Option<(&'static str, String)> {
+    let slot = profile.credential.as_deref();
+    if let Some(account) = slot.and_then(|credential| stored_account(ctx, store, credential)) {
+        let is_key = credential_shapes(ctx).is_some_and(|shapes| shapes.is_key_value(&account));
+        return Some((if is_key { "api-key" } else { "basic" }, account));
+    }
+    slot.and_then(|credential| stored_oauth_client_id(ctx, store, credential))
+        .or_else(|| profile.oauth_client_id.clone())
+        .map(|client_id| ("oauth", client_id))
+}
+
+/// The `ACCOUNT` cell of a `profiles list` row, with the profile parameter it
+/// comes from: a parameter the provisioning operation copies from the typed
+/// credential (`AccountSid` ← `username`), as set on the profile or, for a
+/// `basic` credential that is not a minted key, its username.
+fn listed_account(
+    ctx: &ProfilesContext<'_>,
+    profile: &store::ResolvedProfile,
+    listed: Option<&(&'static str, String)>,
+) -> Option<(String, String)> {
+    let op = ctx.provision.as_ref()?;
+    op.profile_parameters.iter().find_map(|(parameter, field)| {
+        let set = profile.parameters.get(parameter).cloned();
+        let typed = || match listed {
+            Some(("basic", username)) if field == "username" => Some(username.clone()),
+            _ => None,
+        };
+        Some((parameter.clone(), set.or_else(typed)?))
+    })
 }
 
 /// The OAuth2 client id recorded for `credential` — what
@@ -1558,7 +1679,7 @@ fn env_pseudo_row(ctx: &ProfilesContext<'_>) -> Option<serde_json::Value> {
     // `variables`, not `credential`: this row lists *environment variable
     // names*, and reusing the profile key put them under a `CREDENTIAL` header
     // that every real profile row then left blank. The profile rows' own
-    // identifier column is `account`; their slot pointer is `credentials_from`.
+    // identifier column is `auth_id`; their slot pointer is `credentials_from`.
     row.insert("variables".into(), sources.join(", ").into());
     row.insert("note".into(), env_row_note().into());
     Some(serde_json::Value::Object(row))
@@ -2120,10 +2241,23 @@ async fn handle_remove(
         .and_then(|resolved| resolved.credential)
         .unwrap_or_else(|| name.clone());
 
-    // Only purge credentials this profile owned. A profile that borrowed its
-    // parent's `credential` must not delete the parent's token on the way
-    // out — that would log the user out of the tenant they kept.
-    let owns_credential = entry.parent.is_none() || entry.credential.is_some();
+    // Only purge a credential slot no remaining profile still uses. A
+    // profile that borrowed another's slot — through `--parent` or
+    // `--credential <other>` — must not delete it on the way out: that would
+    // log the user out of the profile they kept.
+    let sharer = store
+        .entries()
+        .into_iter()
+        .filter(|other| other.name != name)
+        .find(|other| {
+            store::resolve(store, &other.name)
+                .ok()
+                .and_then(|resolved| resolved.credential)
+                .unwrap_or_else(|| other.name.clone())
+                == credential
+        })
+        .map(|other| other.name);
+    let owns_credential = sharer.is_none();
     if owns_credential {
         for (scheme, _) in ctx.auth_bindings {
             let account = super::keyring_account_for(scheme, &credential);
@@ -2145,8 +2279,8 @@ async fn handle_remove(
     if !owns_credential {
         let _ = writeln!(
             stderr,
-            "  Kept the credential in `{credential}`, which profile `{}` shares.",
-            entry.parent.as_deref().unwrap_or("(parent)"),
+            "  Kept the credential in `{credential}`, which profile `{}` still uses.",
+            sharer.as_deref().unwrap_or_default(),
         );
     }
     Ok(())
@@ -2715,10 +2849,9 @@ pub async fn guided_auth_login(
 ) -> Result<(), CliError> {
     let mut store = open_store(ctx.cli_name)?;
     let mut stderr = std::io::stderr();
-    let default = crate::profiles::active_name().unwrap_or_else(|| "default".to_string());
     let name = prompt_line(
         "Profile name",
-        Some(&default),
+        login_default_profile_name(&store),
         &mut std::io::stdin().lock(),
         &mut stderr,
     )?;
@@ -2737,7 +2870,7 @@ pub async fn guided_auth_login(
         }
         args.push("--force".to_string());
     }
-    let matches = build_profiles_command(config, ctx.vocabulary)
+    let matches = build_profiles_command(config, ctx.vocabulary, ctx.cli_name)
         .try_get_matches_from(args)
         .map_err(|e| CliError::Validation(e.to_string()))?;
     match matches.subcommand() {
@@ -2748,9 +2881,179 @@ pub async fn guided_auth_login(
     }
 }
 
+/// The name `auth login` offers for the profile it creates: `default` while
+/// no profile has it, else none. Offering the active profile made a second
+/// login in a row default to overwriting the profile the first one created.
+fn login_default_profile_name(store: &ProfileStore) -> Option<&'static str> {
+    const DEFAULT: &str = "default";
+    store.entry(DEFAULT).is_none().then_some(DEFAULT)
+}
+
+/// What the spec says a value typed into the provisioning scheme's identifying
+/// credential field (e.g. `username`) may look like.
+struct CredentialShapes {
+    /// The typed credential field the shapes apply to.
+    field: String,
+    /// The profile parameter that field doubles as (`profileParameters`, e.g.
+    /// `AccountSid`) and that parameter's `pattern` on the provisioning
+    /// operation.
+    account: Option<(String, regex::Regex)>,
+    /// The `pattern` of a key the provisioning operation mints, read off the
+    /// revoke operation's parameter that receives it.
+    key: Option<regex::Regex>,
+    /// What to call such a key in errors, from the revoke operation's
+    /// resource and parameter (`keys.remove` + `Sid` → "Key Sid").
+    key_label: String,
+}
+
+impl CredentialShapes {
+    /// The shapes the typed field may take. Validation needs both: with only
+    /// one known, a value of the other kind would be wrongly rejected.
+    fn patterns(&self) -> Vec<(String, &regex::Regex)> {
+        match (&self.account, &self.key) {
+            (Some((parameter, account)), Some(key)) => vec![
+                (humanize_identifier(parameter), account),
+                (self.key_label.clone(), key),
+            ],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the typed credential is a key the operation could have minted
+    /// rather than the account credential it mints from.
+    fn is_key(&self, typed: &TypedCredential) -> bool {
+        typed
+            .fields
+            .iter()
+            .find(|(f, _)| *f == self.field)
+            .is_some_and(|(_, value)| self.is_key_value(value))
+    }
+
+    /// Whether `value` matches the minted key's pattern and not the account's.
+    fn is_key_value(&self, value: &str) -> bool {
+        self.key.as_ref().is_some_and(|re| re.is_match(value))
+            && !self.account.as_ref().is_some_and(|(_, re)| re.is_match(value))
+    }
+}
+
+fn credential_shapes(ctx: &ProfilesContext<'_>) -> Option<CredentialShapes> {
+    let op = ctx.provision.as_ref()?;
+    let pattern = |path: &[String], name: &str| {
+        ctx.bindings
+            .iter()
+            .find_map(|binding| binding.parameter_pattern(path, name))
+            .and_then(|pattern| regex::Regex::new(&pattern).ok())
+    };
+    let op_path = op.op_path();
+    let account = op.profile_parameters.iter().find_map(|(parameter, field)| {
+        Some((field.clone(), parameter.clone(), pattern(&op_path, parameter)?))
+    });
+    let key = ctx.revoke_op_path.as_ref().and_then(|revoke| {
+        op.credential_fields.iter().find_map(|(field, response_field)| {
+            let (parameter, _) = op.revoke_parameters.iter().find(|(_, from)| from == response_field)?;
+            let resource = revoke.len().checked_sub(2).map(|i| revoke[i].as_str()).unwrap_or_default();
+            let resource = resource.strip_suffix('s').unwrap_or(resource);
+            let label = humanize_identifier(&format!("{resource} {parameter}"));
+            Some((field.clone(), pattern(revoke, parameter)?, label))
+        })
+    });
+    let field = account
+        .as_ref()
+        .map(|(field, _, _)| field.clone())
+        .or_else(|| key.as_ref().map(|(field, _, _)| field.clone()))?;
+    let key = key.filter(|(f, _, _)| *f == field);
+    Some(CredentialShapes {
+        key_label: key.as_ref().map(|(_, _, label)| label.clone()).unwrap_or_default(),
+        key: key.map(|(_, re, _)| re),
+        account: account.map(|(_, parameter, re)| (parameter, re)),
+        field,
+    })
+}
+
+/// `AccountSid` / `key Sid` → "Account Sid" / "Key Sid".
+fn humanize_identifier(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c == '_' || c == ' ' {
+            out.push(' ');
+        } else if i == 0 || out.ends_with(' ') {
+            out.extend(c.to_uppercase());
+        } else {
+            if c.is_ascii_uppercase() && out.chars().last().is_some_and(|p| p.is_ascii_lowercase()) {
+                out.push(' ');
+            }
+            out.push(c);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Prompt until the answer matches one of `patterns` (any answer when there
+/// are none), each named by its label when it has one. Empty answers and EOF
+/// are errors.
+fn prompt_matching(
+    label: &str,
+    secret: bool,
+    patterns: &[(String, &regex::Regex)],
+) -> Result<String, CliError> {
+    let mut stderr = std::io::stderr();
+    loop {
+        let value = if secret {
+            read_secret(label, &mut std::io::stdin().lock(), &mut stderr)?
+        } else {
+            prompt_line(label, None, &mut std::io::stdin().lock(), &mut stderr)?
+        };
+        if value.is_empty() {
+            return Err(CliError::Validation(format!("{label} is required.")));
+        }
+        match pattern_mismatch(&value, patterns) {
+            None => return Ok(value),
+            Some(expected) => {
+                let subject = mismatch_subject(label, patterns);
+                if secret {
+                    let _ = writeln!(stderr, "Not a valid {subject}: {expected}.");
+                } else {
+                    let _ = writeln!(stderr, "`{value}` is not a valid {subject}: {expected}.");
+                }
+            }
+        }
+    }
+}
+
+/// What a rejected value should have been: the accepted kinds when several
+/// are named ("Account Sid or Key Sid"), otherwise the prompt's label.
+fn mismatch_subject(label: &str, patterns: &[(String, &regex::Regex)]) -> String {
+    if patterns.len() > 1 && patterns.iter().all(|(kind, _)| !kind.is_empty()) {
+        let kinds: Vec<&str> = patterns.iter().map(|(kind, _)| kind.as_str()).collect();
+        kinds.join(" or ")
+    } else {
+        label.to_string()
+    }
+}
+
+fn pattern_mismatch(value: &str, patterns: &[(String, &regex::Regex)]) -> Option<String> {
+    if patterns.is_empty() || patterns.iter().any(|(_, re)| re.is_match(value)) {
+        return None;
+    }
+    if patterns.len() > 1 && patterns.iter().all(|(label, _)| !label.is_empty()) {
+        let named: Vec<String> = patterns
+            .iter()
+            .map(|(label, re)| {
+                let article = if label.starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" };
+                let shape = crate::text::describe_pattern_brief(re.as_str());
+                format!("{article} {label} ({shape})")
+            })
+            .collect();
+        return Some(format!("it should be {}", named.join(" or ")));
+    }
+    let shown: Vec<&str> = patterns.iter().map(|(_, re)| re.as_str()).collect();
+    Some(format!("it should be {}", crate::text::describe_patterns(&shown)))
+}
+
 fn prompt_guided_credential(
     matches: &ArgMatches,
     ctx: &ProfilesContext<'_>,
+    shapes: Option<&CredentialShapes>,
 ) -> Result<TypedCredential, CliError> {
     let Some(op) = ctx.provision.as_ref() else {
         return Err(CliError::Validation(
@@ -2766,18 +3069,16 @@ fn prompt_guided_credential(
     let fields: Vec<String> = login::scheme_credential_fields(&scheme, ctx.auth_bindings)
         .map(|fields| fields.iter().map(|f| f.to_string()).collect())
         .unwrap_or_else(|| vec!["token".to_string()]);
-    let mut stderr = std::io::stderr();
     let mut values = Vec::with_capacity(fields.len());
+    // A lone field is the whole credential, so it is secret whatever it is called.
+    let lone = fields.len() == 1;
     for field in fields {
         let label = login::field_label(&scheme, &field).unwrap_or_else(|| op.label_for(&field));
-        let value = if is_secret_field(&field) {
-            read_secret(&label, &mut std::io::stdin().lock(), &mut stderr)?
-        } else {
-            prompt_line(&label, None, &mut std::io::stdin().lock(), &mut stderr)?
-        };
-        if value.is_empty() {
-            return Err(CliError::Validation(format!("{label} is required.")));
-        }
+        let patterns = shapes
+            .filter(|shapes| shapes.field == field)
+            .map(CredentialShapes::patterns)
+            .unwrap_or_default();
+        let value = prompt_matching(&label, lone || is_secret_field(&field), &patterns)?;
         values.push((field, value));
     }
     Ok(TypedCredential {
@@ -3174,6 +3475,16 @@ mod tests {
     }
 
     #[test]
+    fn auth_login_offers_default_only_while_no_profile_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.toml");
+        std::fs::write(&path, "version = 1\nactive = \"newAccount\"\n\n[profiles.newAccount]\n").unwrap();
+        assert_eq!(login_default_profile_name(&ProfileStore::at_path(path.clone())), Some("default"));
+        std::fs::write(&path, "version = 1\nactive = \"default\"\n\n[profiles.default]\n").unwrap();
+        assert_eq!(login_default_profile_name(&ProfileStore::at_path(path)), None);
+    }
+
+    #[test]
     fn confirm_default_yes_treats_enter_as_yes_and_eof_as_no() {
         let mut out = Vec::new();
         assert!(confirm_default_yes("q", &mut &b"\n"[..], &mut out).unwrap());
@@ -3181,6 +3492,50 @@ mod tests {
         assert!(!confirm_default_yes("q", &mut &b"n\n"[..], &mut out).unwrap());
         assert!(!confirm_default_yes("q", &mut &b"no\n"[..], &mut out).unwrap());
         assert!(!confirm_default_yes("q", &mut &b""[..], &mut out).unwrap());
+    }
+
+    #[test]
+    fn pattern_mismatch_names_every_accepted_shape() {
+        let account = regex::Regex::new("^AC[0-9a-fA-F]{32}$").unwrap();
+        let key = regex::Regex::new("^SK[0-9a-fA-F]{32}$").unwrap();
+        let sid = format!("AC{}", "a".repeat(32));
+        let labeled = [("Account Sid".to_string(), &account), ("Key Sid".to_string(), &key)];
+        assert_eq!(pattern_mismatch(&sid, &labeled), None);
+        assert_eq!(pattern_mismatch("anything", &[]), None);
+        assert_eq!(
+            pattern_mismatch("ACshort", &labeled).unwrap(),
+            "it should be an Account Sid (AC followed by 32 hexadecimal characters) \
+             or a Key Sid (SK followed by 32 hexadecimal characters)"
+        );
+        assert_eq!(
+            pattern_mismatch("SKshort", &[(String::new(), &account)]).unwrap(),
+            "it should be AC followed by 32 hexadecimal characters (0-9, a-f)"
+        );
+        assert_eq!(humanize_identifier("AccountSid"), "Account Sid");
+        assert_eq!(humanize_identifier("key Sid"), "Key Sid");
+        let shapes = CredentialShapes {
+            field: "username".to_string(),
+            account: Some(("AccountSid".to_string(), account)),
+            key: Some(key),
+            key_label: "Key Sid".to_string(),
+        };
+        let typed = |value: String| TypedCredential {
+            scheme: "basic".to_string(),
+            fields: vec![("username".to_string(), value)],
+        };
+        assert!(shapes.is_key(&typed(format!("SK{}", "0".repeat(32)))));
+        assert!(!shapes.is_key(&typed(sid.clone())));
+        assert!(shapes.is_key_value(&format!("SK{}", "0".repeat(32))));
+        assert!(!shapes.is_key_value(&sid));
+        assert_eq!(shapes.patterns().len(), 2);
+        assert_eq!(mismatch_subject("Api Key", &shapes.patterns()), "Account Sid or Key Sid");
+        assert_eq!(mismatch_subject("Account Sid", &[]), "Account Sid");
+        let key_only = CredentialShapes {
+            account: None,
+            ..shapes
+        };
+        assert!(key_only.patterns().is_empty());
+        assert!(!key_only.is_key(&typed(sid)));
     }
 
     #[test]
@@ -3268,7 +3623,7 @@ mod tests {
         let config = ProfilesConfig::new().provision_operation(
             crate::profiles::ProvisionOperation::new("keys.create").flag("api-key"),
         );
-        let cmd = build_profiles_command(&config, &Vocabulary::default());
+        let cmd = build_profiles_command(&config, &Vocabulary::default(), "test-cli");
         for flag in ["--api-key", "--provision"] {
             let m = cmd
                 .clone()
@@ -3297,7 +3652,7 @@ mod tests {
 
     fn create_matches(args: &[&str]) -> ArgMatches {
         let config = ProfilesConfig::default();
-        build_profiles_command(&config, &vocabulary())
+        build_profiles_command(&config, &vocabulary(), "test-cli")
             .try_get_matches_from(args)
             .expect("args must parse")
             .subcommand_matches("create")
@@ -3513,7 +3868,7 @@ mod tests {
             server_variables: ["region", "edge"].iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         };
-        let command = build_profiles_command(&ProfilesConfig::default(), &vocab);
+        let command = build_profiles_command(&ProfilesConfig::default(), &vocab, "test-cli");
         let create = command.find_subcommand("create").expect("create subcommand");
         let longs: Vec<&str> = create.get_arguments().filter_map(|a| a.get_long()).collect();
         assert!(!longs.contains(&"region"), "{longs:?}");
@@ -3528,7 +3883,7 @@ mod tests {
         // arg with the same clap id would shadow it, so
         // `profiles create p --format json` would quietly set the profile's
         // stored format while looking like a request for JSON output.
-        let command = build_profiles_command(&ProfilesConfig::default(), &Vocabulary::default());
+        let command = build_profiles_command(&ProfilesConfig::default(), &Vocabulary::default(), "test-cli");
         let create = command.find_subcommand("create").expect("create subcommand");
         let longs: Vec<&str> = create.get_arguments().filter_map(|a| a.get_long()).collect();
         assert!(!longs.contains(&"format"), "{longs:?}");
@@ -3537,7 +3892,7 @@ mod tests {
 
     #[test]
     fn with_token_and_from_env_are_mutually_exclusive() {
-        let parsed = build_profiles_command(&ProfilesConfig::default(), &vocabulary())
+        let parsed = build_profiles_command(&ProfilesConfig::default(), &vocabulary(), "test-cli")
             .try_get_matches_from(["profiles", "create", "p", "--with-token", "--from-env"]);
         assert!(parsed.is_err());
     }
@@ -3547,6 +3902,7 @@ mod tests {
         let command = build_profiles_command(
             &ProfilesConfig::default().command_name("tenants"),
             &Vocabulary::default(),
+            "test-cli",
         );
         assert_eq!(command.get_name(), "tenants");
     }
@@ -3556,7 +3912,7 @@ mod tests {
         // `graft_builtin_command` folds into a spec-owned group of the same
         // name, and dispatch is gated on BUILTIN_SUBCOMMANDS. A leaf missing
         // from that list would be grafted but never reachable.
-        let command = build_profiles_command(&ProfilesConfig::default(), &Vocabulary::default());
+        let command = build_profiles_command(&ProfilesConfig::default(), &Vocabulary::default(), "test-cli");
         for sub in command.get_subcommands() {
             assert!(
                 BUILTIN_SUBCOMMANDS.contains(&sub.get_name()),
@@ -3653,5 +4009,31 @@ mod tests {
             assert_eq!(got, expected, "answer {answer:?}");
             assert_eq!(String::from_utf8(out).unwrap(), "Create it? [y/N] ");
         }
+    }
+}
+
+#[cfg(test)]
+mod table_fit_tests {
+    use super::render_profiles_table_styled;
+    use crate::table_layout::TableStyle;
+    use serde_json::json;
+
+    #[test]
+    fn a_narrow_terminal_shortens_the_note_and_keeps_active() {
+        let rows = vec![json!({
+            "profile": "staging", "auth_id": "AC0123456789abcdef", "active": "*",
+            "note": "Credentials come from TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN in the environment"
+        })];
+        let style = TableStyle {
+            width: Some(60),
+            bold: true,
+        };
+        let out = render_profiles_table_styled(&rows, style);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[0].starts_with("\x1b[1mPROFILE"), "{out}");
+        assert!(lines[0].contains("ACTIVE"), "{out}");
+        assert!(lines[1].chars().count() <= 60, "{out}");
+        assert!(lines[1].contains('…'), "{out}");
+        assert!(lines[1].ends_with('*'), "{out}");
     }
 }

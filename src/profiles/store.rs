@@ -129,11 +129,15 @@ pub struct StoredIdentity {
 
 impl StoredIdentity {
     /// The public identifiers (`username`, `client_id`) in a stored value.
+    ///
+    /// A `username` is only public when a `password` is stored beside it. On
+    /// a scheme that omits the password (an API key sent as the username) the
+    /// username *is* the secret, so it is never copied out.
     pub fn of(stored: &str) -> Self {
         let fields: BTreeMap<String, String> = serde_json::from_str(stored).unwrap_or_default();
         let field = |key: &str| fields.get(key).filter(|v| !v.is_empty()).cloned();
         StoredIdentity {
-            account: field("username"),
+            account: field("password").and(field("username")),
             oauth_client_id: field(crate::auth::oauth2::CLIENT_ID_FIELD),
         }
     }
@@ -1113,5 +1117,26 @@ AccountSid = "AC99"
         let entry = store.entry("p").unwrap();
         assert_eq!(entry.parameters.get("ok").unwrap(), "1");
         assert!(!entry.parameters.contains_key("bad"));
+    }
+}
+
+#[cfg(test)]
+mod stored_identity_tests {
+    use super::StoredIdentity;
+
+    #[test]
+    fn username_without_password_is_not_recorded_as_account() {
+        assert_eq!(
+            StoredIdentity::of(r#"{"username":"api_secret_key"}"#).account,
+            None
+        );
+    }
+
+    #[test]
+    fn username_beside_password_is_recorded_as_account() {
+        assert_eq!(
+            StoredIdentity::of(r#"{"username":"AC123","password":"token"}"#).account,
+            Some("AC123".to_string())
+        );
     }
 }

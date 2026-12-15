@@ -65,6 +65,52 @@ impl AuthProvider for AnyAuthProvider {
             .collect()
     }
 
+    /// The first child with credentials wins, so two children holding
+    /// *different* credentials shadow each other. Schemes bound to the same
+    /// sources (several Basic schemes reading the same env vars) are one.
+    fn shadows_credentials(&self, endpoint: &EndpointAuthMetadata) -> bool {
+        self.providers
+            .iter()
+            .any(|p| p.shadows_credentials(endpoint))
+            || distinct_credential_sets(
+                self.providers
+                    .iter()
+                    .filter(|p| p.has_credentials_for(endpoint))
+                    .map(|p| p.sent_credential_hints(endpoint)),
+            ) > 1
+    }
+
+    /// Mirrors [`apply`](Self::apply): the first child with credentials for
+    /// `endpoint`, preferring stored ones when a profile outranks env vars.
+    fn sent_credential_hints(&self, endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        let usable = |p: &&DynAuthProvider| p.has_credentials_for(endpoint);
+        let chosen = if crate::profiles::outranks_env() {
+            self.providers
+                .iter()
+                .filter(usable)
+                .find(|p| p.has_stored_credentials())
+                .or_else(|| self.providers.iter().find(usable))
+        } else {
+            self.providers.iter().find(usable)
+        };
+        chosen
+            .map(|p| p.sent_credential_hints(endpoint))
+            .unwrap_or_default()
+    }
+
+    fn populated_credential_hints_for(&self, endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        self.providers
+            .iter()
+            .flat_map(|p| p.populated_credential_hints_for(endpoint))
+            .collect()
+    }
+
+    fn selected_requirement(&self, requirements: &[HashMap<String, Vec<String>>]) -> Option<usize> {
+        self.providers
+            .iter()
+            .find_map(|p| p.selected_requirement(requirements))
+    }
+
     fn has_credentials_for(&self, endpoint: &EndpointAuthMetadata) -> bool {
         self.providers
             .iter()
@@ -95,6 +141,22 @@ impl AuthProvider for AnyAuthProvider {
         }
         Ok(request)
     }
+}
+
+/// How many different non-empty sets of populated sources there are.
+fn distinct_credential_sets(sets: impl Iterator<Item = Vec<String>>) -> usize {
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for mut set in sets {
+        if set.is_empty() {
+            continue;
+        }
+        set.sort();
+        set.dedup();
+        if !seen.contains(&set) {
+            seen.push(set);
+        }
+    }
+    seen.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -162,6 +224,33 @@ impl AuthProvider for AllAuthProvider {
             .iter()
             .flat_map(|p| p.populated_credential_hints())
             .collect()
+    }
+
+    /// Every child is applied, so no child outranks another.
+    fn shadows_credentials(&self, endpoint: &EndpointAuthMetadata) -> bool {
+        self.providers
+            .iter()
+            .any(|p| p.shadows_credentials(endpoint))
+    }
+
+    fn sent_credential_hints(&self, endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        self.providers
+            .iter()
+            .flat_map(|p| p.sent_credential_hints(endpoint))
+            .collect()
+    }
+
+    fn populated_credential_hints_for(&self, endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        self.providers
+            .iter()
+            .flat_map(|p| p.populated_credential_hints_for(endpoint))
+            .collect()
+    }
+
+    fn selected_requirement(&self, requirements: &[HashMap<String, Vec<String>>]) -> Option<usize> {
+        self.providers
+            .iter()
+            .find_map(|p| p.selected_requirement(requirements))
     }
 
     fn has_credentials_for(&self, endpoint: &EndpointAuthMetadata) -> bool {
@@ -266,6 +355,22 @@ impl AuthProvider for LayeredAuthProvider {
         // back to the trait default, which returns the *unfiltered* hints and
         // silently undid the filtering for every CLI wrapped in a layer.
         self.primary.populated_credential_hints()
+    }
+
+    fn shadows_credentials(&self, endpoint: &EndpointAuthMetadata) -> bool {
+        self.primary.shadows_credentials(endpoint)
+    }
+
+    fn sent_credential_hints(&self, endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        self.primary.sent_credential_hints(endpoint)
+    }
+
+    fn populated_credential_hints_for(&self, endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        self.primary.populated_credential_hints_for(endpoint)
+    }
+
+    fn selected_requirement(&self, requirements: &[HashMap<String, Vec<String>>]) -> Option<usize> {
+        self.primary.selected_requirement(requirements)
     }
 
     fn has_credentials_for(&self, endpoint: &EndpointAuthMetadata) -> bool {
@@ -395,6 +500,90 @@ impl AuthProvider for RoutingAuthProvider {
         hints
     }
 
+    fn sent_credential_hints(&self, endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        match &endpoint.security_requirements {
+            None => self
+                .default
+                .as_ref()
+                .map(|d| d.sent_credential_hints(endpoint))
+                .unwrap_or_default(),
+            Some(reqs) => {
+                let Some(requirement) = self.chosen_requirement(reqs) else {
+                    return Vec::new();
+                };
+                let mut names: Vec<&String> = requirement.keys().collect();
+                names.sort();
+                names
+                    .into_iter()
+                    .flat_map(|name| self.schemes[name].sent_credential_hints(endpoint))
+                    .collect()
+            }
+        }
+    }
+
+    fn selected_requirement(&self, requirements: &[HashMap<String, Vec<String>>]) -> Option<usize> {
+        let chosen = self.chosen_requirement(requirements)?;
+        requirements.iter().position(|r| std::ptr::eq(r, chosen))
+    }
+
+    fn populated_credential_hints_for(&self, endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        match &endpoint.security_requirements {
+            None => match &self.default {
+                Some(d) => d.populated_credential_hints_for(endpoint),
+                None => self.populated_credential_hints(),
+            },
+            Some(reqs) => {
+                let mut names: Vec<&String> = reqs.iter().flat_map(|req| req.keys()).collect();
+                names.sort();
+                names.dedup();
+                names
+                    .into_iter()
+                    .filter_map(|name| self.schemes.get(name))
+                    .flat_map(|p| p.populated_credential_hints_for(endpoint))
+                    .collect()
+            }
+        }
+    }
+
+    /// Mirrors [`apply`](Self::apply): an endpoint with requirements uses the
+    /// first one whose schemes all hold credentials, so two such requirements
+    /// with different credentials shadow each other.
+    fn shadows_credentials(&self, endpoint: &EndpointAuthMetadata) -> bool {
+        let Some(reqs) = &endpoint.security_requirements else {
+            return match &self.default {
+                Some(d) => d.shadows_credentials(endpoint),
+                None => {
+                    self.schemes
+                        .values()
+                        .any(|p| p.shadows_credentials(endpoint))
+                        || distinct_credential_sets(
+                            self.schemes
+                                .values()
+                                .filter(|p| p.has_credentials())
+                                .map(|p| p.sent_credential_hints(endpoint)),
+                        ) > 1
+                }
+            };
+        };
+        let usable: Vec<Vec<&DynAuthProvider>> = reqs
+            .iter()
+            .filter_map(|req| {
+                req.keys()
+                    .map(|name| self.schemes.get(name).filter(|p| p.has_credentials()))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .collect();
+        usable
+            .iter()
+            .flatten()
+            .any(|p| p.shadows_credentials(endpoint))
+            || distinct_credential_sets(usable.iter().map(|req| {
+                req.iter()
+                    .flat_map(|p| p.sent_credential_hints(endpoint))
+                    .collect()
+            })) > 1
+    }
+
     /// Endpoint-aware credential check.
     ///
     /// - **No requirements declared**: defer to the wrapper's `default`
@@ -459,20 +648,7 @@ impl AuthProvider for RoutingAuthProvider {
         // in an ambient other half — the same mixed-provenance trap
         // `resolve_client_id` has to avoid. Left strict until a real API asks
         // for it.
-        let satisfiable = if crate::profiles::outranks_env() {
-            requirements
-                .iter()
-                .find(|req| {
-                    req.keys().all(|name| {
-                        self.schemes
-                            .get(name)
-                            .is_some_and(|p| p.has_stored_credentials())
-                    })
-                })
-                .or_else(|| self.satisfiable_requirement(requirements))
-        } else {
-            self.satisfiable_requirement(requirements)
-        };
+        let satisfiable = self.chosen_requirement(requirements);
 
         let Some(requirement) = satisfiable else {
             // No declared requirement is satisfiable. Diverges from the TS
@@ -501,6 +677,27 @@ impl AuthProvider for RoutingAuthProvider {
 }
 
 impl RoutingAuthProvider {
+    /// The requirement [`apply`](AuthProvider::apply) sends credentials for.
+    fn chosen_requirement<'a>(
+        &self,
+        requirements: &'a [HashMap<String, Vec<String>>],
+    ) -> Option<&'a HashMap<String, Vec<String>>> {
+        if crate::profiles::outranks_env() {
+            requirements
+                .iter()
+                .find(|req| {
+                    req.keys().all(|name| {
+                        self.schemes
+                            .get(name)
+                            .is_some_and(|p| p.has_stored_credentials())
+                    })
+                })
+                .or_else(|| self.satisfiable_requirement(requirements))
+        } else {
+            self.satisfiable_requirement(requirements)
+        }
+    }
+
     fn satisfiable_requirement<'a>(
         &self,
         requirements: &'a [HashMap<String, Vec<String>>],

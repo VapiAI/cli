@@ -476,6 +476,13 @@ fn render_group_skill(
 }
 
 fn group_description(doc: &RestDescription, group_name: &str) -> String {
+    if let Some(help) = doc
+        .scoped_group_help
+        .get(std::slice::from_ref(&group_name.to_string()))
+    {
+        return help.about.clone();
+    }
+
     let tag_description = group_tag_description_for_group(
         group_name,
         doc.group_tag_names.get(group_name).map(Vec::as_slice),

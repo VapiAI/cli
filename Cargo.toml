@@ -66,6 +66,8 @@ percent-encoding = "2.3.2"
 # missing `async-compression` & friends and the generated output fails
 # `cargo build --locked` / `cargo audit`. See patchCargoToml.ts, which inserts
 # the generated crates into the lock but cannot resolve their registry closure.
+# JSON Schema `pattern` enforcement in request validation.
+regex = "1"
 reqwest = { version = "0.12", features = ["json", "multipart", "stream", "gzip"], default-features = false }
 
 # --- Lock-closure-only dependencies ---
@@ -135,6 +137,10 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["n
 # those binaries use the file-backed credential store (see ADR-0008 and the
 # matching `cfg(not(target_env = "musl"))` gates in src/auth/keyring_store.rs).
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "vendored"] }
+
+# Finds the shell `completion` runs in (see `process_info` in src/completions.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
 
 # Keychain writes/deletes that skip keyring's pre-read of the secret (see
 # `macos_keychain` in src/auth/keyring_store.rs). Same major as keyring's.

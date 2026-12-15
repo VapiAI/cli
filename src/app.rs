@@ -125,6 +125,10 @@ pub struct CliApp {
     /// binding via [`Binding::set_root_global_parameters`], which
     /// surfaces them as top-level flags and injects them into requests.
     global_parameters: Vec<crate::openapi::discovery::GlobalParameter>,
+    /// Root-level server variables and server-URL resolver, handed to every
+    /// binding by `propagate_root_server_routing`.
+    server_vars: Vec<crate::openapi::ServerVar>,
+    server_url_resolver: Option<crate::openapi::ServerUrlResolver>,
     /// Optional base URL for per-status-code error documentation links.
     /// When set, API errors append `<base_url>/<http_status_code>` to stderr.
     error_docs_base_url: Option<String>,
@@ -153,6 +157,8 @@ impl CliApp {
             auth_bindings: Vec::new(),
             login_flows: Vec::new(),
             global_parameters: Vec::new(),
+            server_vars: Vec::new(),
+            server_url_resolver: None,
             error_docs_base_url: None,
             profiles: None,
             banner: None,
@@ -318,6 +324,50 @@ impl CliApp {
     /// ```
     pub fn global_parameter(mut self, param: crate::openapi::discovery::GlobalParameter) -> Self {
         self.global_parameters.push(param);
+        self
+    }
+
+    /// Register a server variable at the root CLI level, shared by every
+    /// binding. It gets a global `--<name>` flag, the given env var and a
+    /// profile entry, resolved in that order. Unlike
+    /// [`OpenApiBinding::server_var`](crate::openapi::OpenApiBinding::server_var)
+    /// it can be called from hand-written code after the bindings exist,
+    /// for example from a `custom.rs` `register` function, and it needs no
+    /// `{name}` placeholder in the spec: pair it with
+    /// [`server_url_resolver`](Self::server_url_resolver) to build the host.
+    pub fn server_var(
+        mut self,
+        name: &str,
+        env_var: Option<&str>,
+        description: Option<&str>,
+    ) -> Self {
+        self.server_vars
+            .push(crate::openapi::ServerVar::new(name, env_var, description));
+        self
+    }
+
+    /// Check or rewrite every server URL before a request is built, after
+    /// `{variable}` substitution. The resolver sees each URL and the server
+    /// variables the caller set (flag, env var or profile); it returns
+    /// `Ok(None)` to keep the URL, `Ok(Some(url))` to replace it, or
+    /// `Err(message)` to fail the command before anything is sent.
+    ///
+    /// ```rust,ignore
+    /// app.server_var("region", Some("ACME_REGION"), Some("Region: us or eu"))
+    ///     .server_url_resolver(|server| match server.vars.get("region").map(String::as_str) {
+    ///         None => Ok(None),
+    ///         Some(r @ ("us" | "eu")) => Ok(Some(server.url.replace("api.", &format!("api.{r}.")))),
+    ///         Some(other) => Err(format!("unknown region {other:?}")),
+    ///     })
+    /// ```
+    pub fn server_url_resolver<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(&crate::openapi::ServerUrl<'_>) -> Result<Option<String>, String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.server_url_resolver = Some(std::sync::Arc::new(resolver));
         self
     }
 
@@ -755,6 +805,7 @@ impl CliApp {
         let error = self.resolve_and_install_profile(args).err();
         self.propagate_root_auth();
         self.propagate_root_global_parameters();
+        self.propagate_root_server_routing();
         error
     }
 
@@ -903,6 +954,33 @@ impl CliApp {
         leaves
     }
 
+    /// The built-in command `path` falls under (`auth login`, `profiles use`,
+    /// `completion`), or `None` for an API path. Only known subcommands are
+    /// kept, so the `--help` hint built from it always runs.
+    fn builtin_command(&self, path: &[String]) -> Option<String> {
+        let top = path.first()?;
+        let subcommands: &[&str] = if top == "auth" {
+            &["login", "logout", "status"]
+        } else if self
+            .profiles
+            .as_ref()
+            .is_some_and(|config| config.command_name == *top)
+        {
+            crate::profiles::commands::BUILTIN_SUBCOMMANDS
+        } else if BUILTIN_TOP_LEVEL_COMMANDS.contains(&top.as_str()) {
+            &[]
+        } else {
+            return None;
+        };
+        let mut command = vec![top.as_str()];
+        command.extend(
+            path.get(1)
+                .map(String::as_str)
+                .filter(|sub| subcommands.contains(sub)),
+        );
+        Some(command.join(" "))
+    }
+
     /// Custom commands for a non-empty `--schema` path: the entry of the
     /// command `path` names (hidden or not, as clap still runs it), and the
     /// visible custom commands below `path`.
@@ -993,6 +1071,15 @@ impl CliApp {
     /// parameters are declared once on the root `CliApp` and shared with
     /// every binding, which surfaces them as flags and injects them into
     /// requests. Must be called before `run_inner` / `dispatch_pipeline`.
+    fn propagate_root_server_routing(&mut self) {
+        if self.server_vars.is_empty() && self.server_url_resolver.is_none() {
+            return;
+        }
+        for binding in &mut self.bindings {
+            binding.set_root_server_routing(&self.server_vars, self.server_url_resolver.clone());
+        }
+    }
+
     fn propagate_root_global_parameters(&mut self) {
         if !self.global_parameters.is_empty() {
             for binding in &mut self.bindings {
@@ -1045,7 +1132,7 @@ impl CliApp {
             format: crate::formatter::resolve_format_from_raw_args(&str_args, &self.name),
         };
         match self
-            .dispatch_pipeline(args, profile_error, banner_mode, out)
+            .dispatch_pipeline(args, profile_error, banner_mode, out, output_is_stdout)
             .await
         {
             Ok(PipelineOutcome::Success) => 0,
@@ -1064,6 +1151,7 @@ impl CliApp {
         profile_error: Option<CliError>,
         banner_mode: BannerMode,
         out: &mut W,
+        output_is_stdout: bool,
     ) -> Result<PipelineOutcome, CliError> {
         if self.bindings.is_empty() {
             return Err(CliError::Discovery(
@@ -1194,6 +1282,7 @@ impl CliApp {
                     serde_json::Value::Array(builtin_commands(
                         self.profiles.as_ref(),
                         &self.profiles_vocabulary(),
+                        &self.name,
                     )),
                 );
                 // Hand-written commands registered via `command` /
@@ -1272,6 +1361,13 @@ impl CliApp {
             // `completion`, `man`) are not API operations, and someone asking
             // for help on one should get help, not `discoveryError` exit 4.
             if explicit_schema {
+                if let Some(command) = self.builtin_command(&path) {
+                    return Err(CliError::Validation(format!(
+                        "--schema describes API operations; `{name} {command}` is a built-in \
+                         command, so it has none. Run `{name} {command} --help` for its options.",
+                        name = self.name
+                    )));
+                }
                 return Err(CliError::Discovery(format!(
                     "--schema: no binding contains path `{}`",
                     path.join(" ")
@@ -1339,8 +1435,14 @@ impl CliApp {
             .arg(
                 clap::Arg::new("format")
                     .long("format")
-                    .help("Output format: json, table, yaml, csv, raw, jsonl, http. Default: table when stdout is a TTY, json when piped. Override default with <NAME>_OUTPUT env var. raw emits unmodified server response bytes. jsonl emits one compact JSON value per line (NDJSON); arrays are flattened. http emits the full HTTP response (status line + headers + body) like curl -i (OpenAPI only).".replace("<NAME>", &crate::text::env_var_prefix(&self.name)))
-                    .value_name("FORMAT")
+                    .help(format!(
+                        "Output format. Default: table in a terminal, json when piped; set {}_OUTPUT to change it. raw prints the server's response bytes unchanged. jsonl prints one JSON value per line, one per array item. http prints the full HTTP response (status line, headers and body) like curl -i.",
+                        crate::text::env_var_prefix(&self.name)
+                    ))
+                    .value_name(crate::formatter::FORMAT_VALUE_NAME)
+                    .add(crate::completions::value_candidates(
+                        crate::formatter::FORMAT_VALUES,
+                    ))
                     .global(true),
             )
             // The one shorthand a caller needs beyond TTY detection: piping
@@ -1368,7 +1470,8 @@ impl CliApp {
                     .long(crate::user_agent::suffix_flag())
                     .help(format!(
                         "Product token appended to the User-Agent (e.g. my-app/1.0), so a tool built on top of this CLI can tag its traffic. Takes precedence over {}{}.",
-                        crate::text::env_var_prefix(&self.name), crate::user_agent::suffix_env_segment()
+                        crate::text::env_var_prefix(&self.name),
+                        crate::user_agent::suffix_env_segment()
                     ))
                     .value_name("TOKEN")
                     .global(true),
@@ -1388,14 +1491,14 @@ impl CliApp {
             .arg(
                 clap::Arg::new("spec")
                     .long("spec")
-                    .help("Print the effective OpenAPI spec (source + overlays + overrides merged) to stdout")
+                    .help(crate::cli_args::SPEC_FLAG_HELP)
                     .action(clap::ArgAction::SetTrue)
                     .global(true),
             )
             .arg(
                 clap::Arg::new("spec-raw")
                     .long("spec-raw")
-                    .help("Print the byte-exact embedded source OpenAPI spec(s) to stdout")
+                    .help(crate::cli_args::SPEC_RAW_FLAG_HELP)
                     .action(clap::ArgAction::SetTrue)
                     .global(true),
             );
@@ -1414,6 +1517,7 @@ impl CliApp {
                     .short(crate::profiles::selection::PROFILE_SHORT)
                     .value_name("NAME")
                     .help(self.profile_flag_help(config))
+                    .add(crate::completions::profile_candidates(&self.name))
                     .global(true),
             );
         }
@@ -1468,19 +1572,34 @@ impl CliApp {
         // `auth` is always grafted, even on binaries that declare no OAuth
         // flow — `auth login --with-token` is the universal credential
         // entry point that ships on every Fern CLI (ADR-0007 § always-graft).
-        cli = graft_builtin_command(cli, crate::completions::completion_command());
-        cli = graft_builtin_command(cli, crate::man::man_command());
-        cli = graft_builtin_command(cli, crate::auth::login::build_auth_command());
+        for builtin in [
+            crate::completions::completion_command(&self.name),
+            crate::man::man_command(&self.name),
+            crate::auth::login::build_auth_command(),
+        ] {
+            let builtin = shadow_root_globals(&cli, builtin);
+            cli = graft_builtin_command(cli, builtin);
+        }
 
         // `profiles`, when the generator opted in. Folded into a spec-owned
         // group of the same name rather than colliding with it, exactly as
         // `auth` is.
         if let Some(ref config) = self.profiles {
-            cli = graft_builtin_command(
-                cli,
-                crate::profiles::commands::build_profiles_command(config, &profiles_vocabulary),
+            let profiles = crate::profiles::commands::build_profiles_command(
+                config,
+                &profiles_vocabulary,
+                &self.name,
             );
+            let profiles = shadow_root_globals(&cli, profiles);
+            cli = graft_builtin_command(cli, profiles);
         }
+
+        cli = hide_inapplicable_global_flags(
+            cli,
+            self.profiles.as_ref(),
+            spec_owns_auth,
+            spec_owns_profiles,
+        );
 
         // 1d. Apply Tier 1 deferred operations (alias, hide, stability)
         // before completion/man generation so aliases appear in tab-
@@ -1509,6 +1628,10 @@ impl CliApp {
             }
         }
 
+        // Groups with no configured or tag description get a summary of
+        // their children instead of the generic placeholder.
+        cli = crate::openapi::commands::describe_generic_groups(cli);
+
         // 1e. Group every global flag under its own `--help` section so leaf
         // help leads with the operation's own required/optional parameters.
         cli = crate::cli_args::apply_global_help_heading(cli);
@@ -1536,6 +1659,13 @@ impl CliApp {
                 .map_err(|e| CliError::Other(e.into()))?;
             return Ok(PipelineOutcome::HelpShown);
         }
+        if crate::early_intercept::first_positional_is(&str_args, "autocomplete")
+            && cli.find_subcommand("autocomplete").is_none()
+        {
+            crate::completions::legacy_autocomplete(&self.name, &str_args, out)
+                .map_err(|e| CliError::Other(e.into()))?;
+            return Ok(PipelineOutcome::HelpShown);
+        }
         if crate::completions::wants_completion(&str_args) {
             let raw_shell_arg = crate::early_intercept::nth_positional(&str_args, 1);
             match raw_shell_arg {
@@ -1543,6 +1673,13 @@ impl CliApp {
                     Some(shell) => {
                         crate::completions::write_registration(&shell.to_string(), &self.name, out)
                             .map_err(|e| CliError::Other(e.into()))?;
+                        if output_is_stdout && std::io::stdout().is_terminal() {
+                            if let Some(hint) =
+                                crate::completions::setup_hint(&shell.to_string(), &self.name)
+                            {
+                                eprintln!("\n{hint}");
+                            }
+                        }
                         return Ok(PipelineOutcome::HelpShown);
                     }
                     None => {
@@ -1552,12 +1689,132 @@ impl CliApp {
                     }
                 },
                 None => {
-                    if let Some(sub) = cli.find_subcommand_mut("completion") {
-                        let _ = sub.write_help(out);
+                    let wants_help = str_args
+                        .iter()
+                        .take_while(|a| a.as_str() != "--")
+                        .any(|a| a == "--help" || a == "-h");
+                    let detected = if wants_help {
+                        None
+                    } else {
+                        crate::completions::detect_shell()
+                    };
+                    // Captured by `eval "$(<CLI> completion)"`: stdout is the script the
+                    // shell runs, so messages go to stderr.
+                    let evaluated =
+                        !wants_help && output_is_stdout && !std::io::stdout().is_terminal();
+                    let Some(shell) = detected else {
+                        use std::io::Write as _;
+                        let mut help: Vec<u8> = Vec::new();
+                        if !wants_help {
+                            let _ = writeln!(
+                                help,
+                                "Could not detect a bash, zsh, fish or PowerShell shell. Set up completion for your shell:\n"
+                            );
+                        }
+                        if let Some(sub) = cli.find_subcommand_mut("completion") {
+                            let _ = sub.write_help(&mut help);
+                        }
+                        let _ = if evaluated {
+                            std::io::stderr().write_all(&help)
+                        } else {
+                            out.write_all(&help)
+                        };
+                        return Ok(PipelineOutcome::HelpShown);
+                    };
+                    if str_args
+                        .iter()
+                        .take_while(|a| a.as_str() != "--")
+                        .any(|a| a == "--dry-run")
+                    {
+                        return Err(dry_run_rejection(&self.name, "completion"));
+                    }
+                    let enabled = match crate::completions::enable_completion(shell, &self.name) {
+                        Ok(enabled) => enabled,
+                        // Under `eval`, still enable it here; stdout must stay a script.
+                        Err(e) if evaluated => {
+                            eprintln!("Could not save {shell} completion for new terminals: {e}");
+                            crate::completions::write_activation(shell, &self.name, out)
+                                .map_err(|e| CliError::Other(e.into()))?;
+                            return Ok(PipelineOutcome::HelpShown);
+                        }
+                        Err(e) => {
+                            return Err(CliError::Other(anyhow::anyhow!(
+                                "could not enable {shell} completion: {e}"
+                            )))
+                        }
+                    };
+                    let status = if enabled.already_enabled {
+                        format!("✓ {} autocompletion is already enabled.", self.name)
+                    } else {
+                        format!("✓ {} autocompletion is now enabled.", self.name)
+                    };
+                    if evaluated {
+                        crate::completions::write_activation(shell, &self.name, out)
+                            .map_err(|e| CliError::Other(e.into()))?;
+                        eprintln!("✓ {} autocompletion is now enabled.", self.name);
+                    } else if output_is_stdout
+                        && std::io::stdin().is_terminal()
+                        && std::io::stdout().is_terminal()
+                        && std::env::var_os("CI").is_none()
+                        && crate::completions::on_path(&self.name)
+                        && crate::completions::run_from_interactive_shell()
+                        && std::env::var_os(crate::completions::fresh_shell_env_var(&self.name))
+                            .is_none()
+                    {
+                        // This shell started before the setup existed, so start
+                        // one that reads it.
+                        let _ = writeln!(out, "{status}");
+                        let _ = out.flush();
+                        if let Err(e) = crate::completions::start_fresh_shell(shell, &self.name) {
+                            let _ = writeln!(
+                                out,
+                                "Could not start {shell}: {e}. Open a new terminal to use completion."
+                            );
+                        }
+                    } else {
+                        let _ = writeln!(out, "{status} Open a new terminal to use it.");
                     }
                     return Ok(PipelineOutcome::HelpShown);
                 }
             }
+        }
+        if crate::custom_docs::wants_docs(&str_args) {
+            // Custom commands and the built-ins: the generator documents
+            // every spec command already.
+            let mut registrations: Vec<(Vec<String>, clap::Command)> = self
+                .cli_commands
+                .iter()
+                .map(|cc| (cc.path.clone(), cc.cmd.clone()))
+                .collect();
+            registrations.push((
+                Vec::new(),
+                crate::completions::completion_command(&self.name),
+            ));
+            registrations.push((Vec::new(), crate::man::man_command(&self.name)));
+            registrations.push((Vec::new(), crate::auth::login::build_auth_command()));
+            if let Some(ref config) = self.profiles {
+                registrations.push((
+                    Vec::new(),
+                    crate::profiles::commands::build_profiles_command(
+                        config,
+                        &profiles_vocabulary,
+                        &self.name,
+                    ),
+                ));
+            }
+            let replaced: Vec<Vec<String>> = self
+                .cli_commands
+                .iter()
+                .map(|cc| {
+                    let mut path = cc.path.clone();
+                    path.push(cc.cmd.get_name().to_string());
+                    path
+                })
+                .collect();
+            let dir = crate::custom_docs::target_dir(&str_args);
+            crate::custom_docs::write(&cli, &self.name, &registrations, &replaced, &dir, out)
+                .map_err(|e| CliError::Other(e.into()))?;
+            return Ok(PipelineOutcome::HelpShown);
         }
         if crate::man::wants_man(&str_args) {
             let has_help = str_args
@@ -1578,7 +1835,7 @@ impl CliApp {
         }
 
         // 3. Parse argv.
-        let matches = match cli.try_get_matches_from(&args) {
+        let matches = match cli.try_get_matches_from_mut(&args) {
             Ok(m) => m,
             Err(e)
                 if e.kind() == clap::error::ErrorKind::DisplayHelp
@@ -1586,6 +1843,17 @@ impl CliApp {
                         == clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
                     || e.kind() == clap::error::ErrorKind::DisplayVersion =>
             {
+                // Re-render subcommand help without the Global options block
+                // the root `--help` already shows. Only the help path pays for
+                // the second parse.
+                let e = if e.kind() == clap::error::ErrorKind::DisplayVersion {
+                    e
+                } else {
+                    crate::cli_args::hide_global_help_below_root(cli, &self.name)
+                        .try_get_matches_from(&args)
+                        .err()
+                        .unwrap_or(e)
+                };
                 if banner_mode == BannerMode::Color {
                     let help = e.render().ansi().to_string();
                     if let Some(banner) = &self.banner {
@@ -1660,6 +1928,7 @@ impl CliApp {
                 Some("login" | "logout" | "status")
             );
             if builtin_sub || !spec_owns_auth {
+                reject_dry_run_on_local_command(&self.name, &op_path, &matches)?;
                 if let (Some(config), Some(("login", login_matches))) =
                     (&self.profiles, auth_matches.subcommand())
                 {
@@ -1704,6 +1973,7 @@ impl CliApp {
                         crate::profiles::commands::BUILTIN_SUBCOMMANDS.contains(&sub)
                     });
                     if builtin_sub || !spec_owns_profiles {
+                        reject_dry_run_on_local_command(&self.name, &op_path, &matches)?;
                         crate::profiles::commands::dispatch_profiles(
                             profile_matches,
                             &crate::profiles::commands::ProfilesContext {
@@ -1777,6 +2047,10 @@ impl CliApp {
                 pipeline
                     .emit(out, &transformed, false, true)
                     .map_err(|e| CliError::Other(e.into()))?;
+                if let Some(confirmation) = &pipeline.confirmation {
+                    let _ = std::io::Write::flush(out);
+                    eprintln!("{confirmation}");
+                }
                 Ok(PipelineOutcome::Success)
             }
             Ok(DispatchResult::Record(value)) => {
@@ -1828,6 +2102,48 @@ impl CliApp {
 
 /// Walk the `ArgMatches` subcommand chain to extract the operation path
 /// and the leaf subcommand's matches.
+/// Built-in commands that change local state (saved profiles, stored
+/// credentials) rather than send an API request. `--dry-run` previews a
+/// request, so it cannot apply to them; silently running the change instead
+/// would surprise whoever asked for a preview.
+const LOCAL_STATE_COMMANDS: &[&str] = &[
+    "auth login",
+    "auth logout",
+    "create",
+    "use",
+    "set",
+    "remove",
+];
+
+fn dry_run_rejection(cli_name: &str, command: &str) -> CliError {
+    CliError::Validation(format!(
+        "--dry-run previews API requests; `{cli_name} {command}` changes local settings \
+         instead, so nothing was done. Run it without --dry-run."
+    ))
+}
+
+fn reject_dry_run_on_local_command(
+    cli_name: &str,
+    op_path: &[String],
+    matches: &clap::ArgMatches,
+) -> Result<(), CliError> {
+    let dry_run = matches
+        .try_get_one::<bool>("dry-run")
+        .ok()
+        .flatten()
+        .copied()
+        .unwrap_or(false);
+    let joined = op_path.join(" ");
+    let leaf = match op_path {
+        [group, leaf] if group != "auth" => leaf.as_str(),
+        _ => joined.as_str(),
+    };
+    if dry_run && LOCAL_STATE_COMMANDS.contains(&leaf) {
+        return Err(dry_run_rejection(cli_name, &joined));
+    }
+    Ok(())
+}
+
 fn resolve_op_path(matches: &clap::ArgMatches) -> (Vec<String>, &clap::ArgMatches) {
     let mut path = Vec::new();
     let mut current = matches;
@@ -1912,6 +2228,26 @@ fn graft_merged_subtree(
 /// so both surfaces stay reachable (`<bin> auth login` and `<bin> auth me`).
 /// Exact leaf collisions follow the `graft_subcommand` rule: the
 /// framework-owned leaf wins.
+/// Give `builtin` a hidden stand-in for every root global whose long name
+/// one of its commands already declares (e.g. a spec server variable
+/// `{scheme}` vs `auth login --scheme`), so clap does not propagate the
+/// global there and reject the whole tree for a duplicate long name.
+fn shadow_root_globals(cli: &clap::Command, builtin: clap::Command) -> clap::Command {
+    let mut wrapper = clap::Command::new("builtin").subcommand(builtin);
+    for global in cli.get_arguments().filter(|a| a.is_global_set()) {
+        let Some(long) = global.get_long() else {
+            continue;
+        };
+        let mut stand_in = clap::Arg::new(global.get_id().clone()).hide(true);
+        if let Some(env) = global.get_env() {
+            stand_in = stand_in.env(env.to_os_string());
+        }
+        wrapper = crate::openapi::shadow_global_where_long_is_taken(wrapper, &stand_in, long);
+    }
+    let shadowed = wrapper.get_subcommands().next().cloned();
+    shadowed.expect("wrapper holds the built-in")
+}
+
 fn graft_builtin_command(cli: clap::Command, builtin: clap::Command) -> clap::Command {
     let name = builtin.get_name().to_string();
     if cli.find_subcommand(&name).is_none() {
@@ -2257,6 +2593,117 @@ fn apply_hide_global_flags(cli: clap::Command, path: &[String], flags: &[String]
     })
 }
 
+/// Root global flags that only affect an API request: built-in commands
+/// never send one with them (`profiles remove --revoke` honors `base-url`
+/// alone).
+const REQUEST_GLOBAL_FLAGS: &[&str] = &[
+    "dry-run",
+    "debug",
+    "base-url",
+    "user-agent-suffix",
+    "schema",
+    "spec",
+    "spec-raw",
+];
+
+/// Root global flags read by the output pipeline.
+const OUTPUT_GLOBAL_FLAGS: &[&str] = &["format", "human", "quiet", "query"];
+
+/// Hide the root global flags a built-in command ignores, so its TAB list
+/// (and `--schema`) shows only the flags it honors. They still parse, like
+/// [`CliApp::hide_global_flags`]. A group the spec also owns is left alone,
+/// since its spec-owned commands take every flag; only the built-in leaves
+/// grafted into it are tidied.
+fn hide_inapplicable_global_flags(
+    mut cli: clap::Command,
+    profiles: Option<&crate::profiles::ProfilesConfig>,
+    spec_owns_auth: bool,
+    spec_owns_profiles: bool,
+) -> clap::Command {
+    let profile_flag = crate::profiles::selection::PROFILE_FLAG;
+    let output_and_profile: Vec<&str> = OUTPUT_GLOBAL_FLAGS
+        .iter()
+        .copied()
+        .chain(std::iter::once(profile_flag))
+        .collect();
+    // Groups first: a leaf's own copy of a flag overrides the one its group
+    // passes down, so a leaf can show a flag its group hides.
+    let mut targets: Vec<(Vec<&str>, Vec<&str>)> = Vec::new();
+    if !spec_owns_auth {
+        targets.push((vec!["auth"], vec![]));
+    }
+    // Guided `auth login` creates a profile and mints its key through the
+    // API, so `--base-url` routes that request.
+    let mints_key = profiles.is_some_and(|c| c.provision_operation.is_some());
+    let login_kept = if mints_key {
+        vec![profile_flag, "base-url"]
+    } else {
+        vec![profile_flag]
+    };
+    targets.extend([
+        (vec!["completion"], vec![]),
+        (vec!["man"], vec![]),
+        (vec!["auth", "login"], login_kept),
+        (vec!["auth", "logout"], vec![profile_flag]),
+        (vec!["auth", "status"], output_and_profile.clone()),
+    ]);
+    if let Some(config) = profiles {
+        let group = config.command_name.as_str();
+        if !spec_owns_profiles {
+            targets.push((vec![group], vec![]));
+        }
+        let remove_kept = if config.revoke_operation.is_some() {
+            vec!["base-url"]
+        } else {
+            vec![]
+        };
+        targets.extend([
+            (vec![group, "create"], vec![profile_flag]),
+            (vec![group, "list"], output_and_profile.clone()),
+            (vec![group, "use"], vec![]),
+            (vec![group, "set"], vec![]),
+            (vec![group, "show"], output_and_profile.clone()),
+            (vec![group, "remove"], remove_kept),
+            (vec![group, "current"], output_and_profile),
+        ]);
+    }
+    let globals: Vec<clap::Arg> = cli
+        .get_arguments()
+        .filter(|a| {
+            let id = a.get_id().as_str();
+            a.is_global_set()
+                && (REQUEST_GLOBAL_FLAGS.contains(&id)
+                    || OUTPUT_GLOBAL_FLAGS.contains(&id)
+                    || id == profile_flag)
+        })
+        .cloned()
+        .collect();
+    for (path, kept) in targets {
+        let path: Vec<String> = path.into_iter().map(str::to_string).collect();
+        if !has_path(&cli, &path) {
+            continue;
+        }
+        let copies: Vec<clap::Arg> = globals
+            .iter()
+            .map(|a| {
+                let hidden = !kept.contains(&a.get_id().as_str());
+                a.clone().hide(hidden || a.is_hide_set())
+            })
+            .collect();
+        cli = modify_at_path(cli, &path, &|mut c| {
+            for arg in &copies {
+                if c.get_arguments()
+                    .all(|existing| existing.get_id() != arg.get_id())
+                {
+                    c = c.arg(arg.clone());
+                }
+            }
+            c
+        });
+    }
+    cli
+}
+
 /// Apply a stability badge to the command at `path`.
 fn apply_stability(cli: clap::Command, path: &[String], stability: &Stability) -> clap::Command {
     modify_at_path(cli, path, &|c| {
@@ -2312,8 +2759,11 @@ fn global_flags(
         }),
         serde_json::json!({
             "flag": "--format",
-            "valueName": "FORMAT",
-            "description": "Output format: json, table, yaml, csv, raw, jsonl, http. Default: table when stdout is a TTY, json when piped",
+            "valueName": crate::formatter::FORMAT_VALUE_NAME,
+            "description": format!(
+                "Output format. Default: table in a terminal, json when piped; set {}_OUTPUT to change it",
+                crate::text::env_var_prefix(cli_name)
+            ),
         }),
         serde_json::json!({
             "flag": "--base-url",
@@ -2325,7 +2775,8 @@ fn global_flags(
             "valueName": "TOKEN",
             "description": format!(
                 "Product token appended to the User-Agent (e.g. my-app/1.0). Takes precedence over {}{}.",
-                crate::text::env_var_prefix(cli_name), crate::user_agent::suffix_env_segment()
+                crate::text::env_var_prefix(cli_name),
+                crate::user_agent::suffix_env_segment()
             ),
         }),
         serde_json::json!({
@@ -2343,11 +2794,11 @@ fn global_flags(
         }),
         serde_json::json!({
             "flag": "--spec",
-            "description": "Print the effective OpenAPI spec (source + overlays + overrides merged) to stdout",
+            "description": crate::cli_args::SPEC_FLAG_HELP,
         }),
         serde_json::json!({
             "flag": "--spec-raw",
-            "description": "Print the byte-exact embedded source OpenAPI spec(s) to stdout",
+            "description": crate::cli_args::SPEC_RAW_FLAG_HELP,
         }),
         // Registered on every operation command, so genuinely global from an
         // agent's point of view even though they are not clap `global(true)`
@@ -2359,11 +2810,11 @@ fn global_flags(
         }),
         serde_json::json!({
             "flag": "--no-retry",
-            "description": "Disable retries for this operation, including network errors",
+            "description": crate::cli_args::NO_RETRY_FLAG_HELP,
         }),
         serde_json::json!({
             "flag": "--no-extract",
-            "description": "Print the full response body without extracting the configured return value",
+            "description": crate::cli_args::NO_EXTRACT_FLAG_HELP,
         }),
         serde_json::json!({
             "flag": "--help",
@@ -2403,15 +2854,16 @@ fn global_flags(
 fn builtin_commands(
     profiles: Option<&crate::profiles::ProfilesConfig>,
     vocabulary: &crate::profiles::commands::Vocabulary,
+    cli_name: &str,
 ) -> Vec<serde_json::Value> {
     let mut commands: Vec<clap::Command> = vec![
         crate::auth::login::build_auth_command(),
-        crate::completions::completion_command(),
-        crate::man::man_command(),
+        crate::completions::completion_command(cli_name),
+        crate::man::man_command(cli_name),
     ];
     if let Some(config) = profiles {
         commands.push(crate::profiles::commands::build_profiles_command(
-            config, vocabulary,
+            config, vocabulary, cli_name,
         ));
     }
 

@@ -64,6 +64,14 @@ impl AuthProvider for BearerAuthProvider {
         self.token.populated_credential_hints()
     }
 
+    fn shadows_credentials(&self, _endpoint: &EndpointAuthMetadata) -> bool {
+        self.token.is_shadowed()
+    }
+
+    fn sent_credential_hints(&self, _endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        self.token.sent_credential_hints()
+    }
+
     fn apply(
         &self,
         request: reqwest::RequestBuilder,
@@ -201,6 +209,16 @@ impl AuthProvider for BasicAuthProvider {
         hints
     }
 
+    fn shadows_credentials(&self, _endpoint: &EndpointAuthMetadata) -> bool {
+        self.username.is_shadowed() || self.password.is_shadowed()
+    }
+
+    fn sent_credential_hints(&self, _endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        let mut hints = self.username.sent_credential_hints();
+        hints.extend(self.password.sent_credential_hints());
+        hints
+    }
+
     fn apply(
         &self,
         request: reqwest::RequestBuilder,
@@ -298,6 +316,18 @@ impl AuthProvider for HeaderAuthProvider {
 
     fn credential_hints(&self) -> Vec<String> {
         self.token.credential_hints()
+    }
+
+    fn populated_credential_hints(&self) -> Vec<String> {
+        self.token.populated_credential_hints()
+    }
+
+    fn shadows_credentials(&self, _endpoint: &EndpointAuthMetadata) -> bool {
+        self.token.is_shadowed()
+    }
+
+    fn sent_credential_hints(&self, _endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        self.token.sent_credential_hints()
     }
 
     fn apply(

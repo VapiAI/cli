@@ -284,7 +284,7 @@ fn visible_size(rendered: &str) -> (usize, usize) {
 }
 
 #[cfg(unix)]
-fn stdout_terminal_size() -> Option<(usize, usize)> {
+pub(crate) fn stdout_terminal_size() -> Option<(usize, usize)> {
     use std::io::IsTerminal;
     if !std::io::stdout().is_terminal() {
         return None;
@@ -297,7 +297,7 @@ fn stdout_terminal_size() -> Option<(usize, usize)> {
 }
 
 #[cfg(not(unix))]
-fn stdout_terminal_size() -> Option<(usize, usize)> {
+pub(crate) fn stdout_terminal_size() -> Option<(usize, usize)> {
     None
 }
 

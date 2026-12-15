@@ -18,7 +18,32 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+
+/// Long name of the field picker on operations without `x-fern-cli-table`.
+pub const PICKER_FLAG: &str = "properties";
+
+/// The spec an operation's picker works against: its declared
+/// `x-fern-cli-table` (the `--columns` picker), or, for any other operation
+/// that returns JSON, a field spec of its `x-twilio.defaultOutputProperties`
+/// (every field when it has none) for `--properties`.
+pub(crate) fn effective_spec(
+    method: &crate::openapi::discovery::RestMethod,
+) -> Option<std::borrow::Cow<'_, TableSpec>> {
+    if let Some(spec) = method.table.as_ref() {
+        return Some(std::borrow::Cow::Borrowed(spec));
+    }
+    let returns_json =
+        method.response.is_some() && !method.has_binary_response && method.streaming.is_none();
+    returns_json.then(|| {
+        let mut spec =
+            TableSpec::from_fields(method.default_properties.as_deref().unwrap_or_default());
+        spec.known_fields = method.response_fields.clone();
+        std::borrow::Cow::Owned(spec)
+    })
+}
 use std::fmt::Write;
+
+use crate::table_layout::{one_line, truncate, ColumnFit, TableStyle};
 
 /// Widest a column grows when the spec sets no `maxWidth`. Matches the
 /// generic table formatter.
@@ -26,22 +51,56 @@ const DEFAULT_MAX_WIDTH: usize = 60;
 
 /// Column widths of a streamed `--page-all` table, set by the first page
 /// with rows and reused for later pages so their columns line up under the
-/// one header. Longer values on later pages are cut off with `…`.
+/// one header. Longer values on later pages are cut off with `…`. `None`
+/// marks a column hidden to fit the terminal.
 #[derive(Debug, Clone, Default)]
-pub struct PageWidths(std::sync::Arc<std::sync::Mutex<Option<Vec<usize>>>>);
+pub struct PageWidths(std::sync::Arc<std::sync::Mutex<PageLayouts>>);
+
+#[derive(Debug, Default)]
+struct PageLayouts {
+    declared: Option<Vec<Option<usize>>>,
+    generic: Option<crate::formatter::GenericLayout>,
+}
 
 impl PageWidths {
-    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Option<Vec<usize>>) -> R) -> R {
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Option<Vec<Option<usize>>>) -> R) -> R {
         let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut slot)
+        f(&mut slot.declared)
+    }
+
+    /// The same, for a streamed generic table (no `x-fern-cli-table`).
+    pub(crate) fn with_generic<R>(
+        &self,
+        f: impl FnOnce(&mut Option<crate::formatter::GenericLayout>) -> R,
+    ) -> R {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut slot.generic)
     }
 }
 
 /// Parsed `x-fern-cli-table` extension.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TableSpec {
     pub columns: Vec<TableColumn>,
+    /// Built for `--properties` from `x-twilio.defaultOutputProperties` (or
+    /// nothing) rather than declared with `x-fern-cli-table`.
+    #[serde(skip)]
+    pub fields_mode: bool,
+    /// Field names the response can have (`--properties` only). A name
+    /// outside this list is an error rather than an empty column.
+    #[serde(skip)]
+    pub known_fields: Option<KnownFields>,
+}
+
+/// Field names a response's records can have, from its schema.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnownFields {
+    /// The record fields, listed in the unknown-field error.
+    pub fields: Vec<String>,
+    /// Also accepted: a list envelope's own keys (`meta`), which a single
+    /// record of the same shape would have.
+    pub envelope: Vec<String>,
 }
 
 /// One column of a [`TableSpec`].
@@ -62,6 +121,9 @@ pub struct TableColumn {
     /// `false` hides the column unless the user adds it with `--columns`.
     #[serde(default = "default_true")]
     pub default: bool,
+    /// Match field names across case and `_`/`-` (`--properties` only).
+    #[serde(skip)]
+    pub loose: bool,
 }
 
 fn default_true() -> bool {
@@ -114,6 +176,27 @@ impl TableSpec {
         Ok(spec)
     }
 
+    /// A field-picker spec whose default columns are `fields`.
+    pub fn from_fields(fields: &[String]) -> Self {
+        let columns = fields
+            .iter()
+            .map(|f| TableColumn {
+                header: f.clone(),
+                path: f.clone(),
+                align: Align::Left,
+                max_width: None,
+                format: None,
+                default: true,
+                loose: true,
+            })
+            .collect();
+        Self {
+            columns,
+            fields_mode: true,
+            known_fields: None,
+        }
+    }
+
     /// Columns shown when `--columns` is not passed.
     pub fn default_columns(&self) -> Vec<TableColumn> {
         self.columns.iter().filter(|c| c.default).cloned().collect()
@@ -130,7 +213,16 @@ impl TableSpec {
     /// unknown name in a list or after `+` is treated as a field path, so
     /// users can show fields the spec does not declare.
     pub fn select(&self, selection: Option<&str>) -> Result<Option<Vec<TableColumn>>, String> {
+        let flag = if self.fields_mode {
+            "--properties"
+        } else {
+            "--columns"
+        };
         let Some(selection) = selection else {
+            // No declared columns: the generic table with every field.
+            if self.columns.is_empty() {
+                return Ok(None);
+            }
             return Ok(Some(self.default_columns()));
         };
         let tokens: Vec<&str> = selection
@@ -139,11 +231,11 @@ impl TableSpec {
             .filter(|t| !t.is_empty())
             .collect();
         if tokens.is_empty() {
-            return Err("--columns needs at least one column name".to_string());
+            return Err(format!("{flag} needs at least one column name"));
         }
         if tokens.iter().any(|t| t.eq_ignore_ascii_case("all")) {
             if tokens.len() > 1 {
-                return Err("--columns all can't be combined with other columns".to_string());
+                return Err(format!("{flag} all can't be combined with other columns"));
             }
             return Ok(None);
         }
@@ -152,16 +244,21 @@ impl TableSpec {
             .filter(|t| t.starts_with('+') || t.starts_with('-'))
             .count();
         if modifiers != 0 && modifiers != tokens.len() {
-            return Err(
-                "--columns takes either a list of columns (name,stage) or changes to the \
+            return Err(format!(
+                "{flag} takes either a list of columns (name,stage) or changes to the \
                  default columns (+description,-sync), not both"
-                    .to_string(),
-            );
+            ));
+        }
+        if modifiers != 0 && self.columns.is_empty() {
+            return Err(format!(
+                "{flag} takes a comma-separated list of fields, e.g. {flag} id,name"
+            ));
         }
 
         if modifiers == 0 {
             let mut columns: Vec<TableColumn> = Vec::new();
             for token in &tokens {
+                self.check_known(token)?;
                 let column = self.column_for(token);
                 if !columns.contains(&column) {
                     columns.push(column);
@@ -174,9 +271,10 @@ impl TableSpec {
         for token in tokens {
             let name = token[1..].trim();
             if name.is_empty() {
-                return Err(format!("--columns: `{token}` is missing a column name"));
+                return Err(format!("{flag}: `{token}` is missing a column name"));
             }
             if token.starts_with('+') {
+                self.check_known(name)?;
                 let column = self.column_for(name);
                 if !columns.contains(&column) {
                     columns.push(column);
@@ -186,7 +284,7 @@ impl TableSpec {
                 columns.retain(|c| !matches_name(c, name));
                 if columns.len() == before {
                     return Err(format!(
-                        "--columns: `{name}` is not one of the shown columns ({})",
+                        "{flag}: `{name}` is not one of the shown columns ({})",
                         self.default_columns()
                             .iter()
                             .map(|c| c.header.as_str())
@@ -205,9 +303,48 @@ impl TableSpec {
                 .unwrap_or(usize::MAX)
         });
         if columns.is_empty() {
-            return Err("--columns removed every column".to_string());
+            return Err(format!("{flag} removed every column"));
         }
         Ok(Some(columns))
+    }
+
+    /// Names TAB offers for the picker: the response's fields for
+    /// `--properties`, else the declared columns' paths.
+    pub fn completion_names(&self) -> Vec<String> {
+        match self
+            .known_fields
+            .as_ref()
+            .filter(|k| self.fields_mode && !k.fields.is_empty())
+        {
+            Some(known) => known.fields.clone(),
+            None => self.columns.iter().map(|c| c.path.clone()).collect(),
+        }
+    }
+
+    /// Reject a `--properties` name the response schema doesn't have. A dot
+    /// path is checked by its first segment.
+    fn check_known(&self, name: &str) -> Result<(), String> {
+        let Some(known) = self
+            .known_fields
+            .as_ref()
+            .filter(|k| self.fields_mode && !k.fields.is_empty())
+        else {
+            return Ok(());
+        };
+        let head = name.split('.').next().unwrap_or(name);
+        let wanted = [normalize_key(name), normalize_key(head)];
+        if known
+            .fields
+            .iter()
+            .chain(&known.envelope)
+            .any(|k| wanted.contains(&normalize_key(k)))
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "--{PICKER_FLAG}: unknown field `{name}`. Fields: {}",
+            known.fields.join(", ")
+        ))
     }
 
     fn column_for(&self, name: &str) -> TableColumn {
@@ -222,6 +359,7 @@ impl TableSpec {
                 max_width: None,
                 format: None,
                 default: true,
+                loose: self.fields_mode,
             })
     }
 
@@ -235,6 +373,14 @@ impl TableSpec {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        if self.fields_mode {
+            let defaults = if self.columns.is_empty() {
+                "every field".to_string()
+            } else {
+                names(true)
+            };
+            return format!("Fields to show, comma-separated, or `all`. Default: {defaults}");
+        }
         let mut help = format!(
             "Columns for table output, comma-separated. Use +COL / -COL to change the \
              default set, a field path for an undeclared field, or `all` for every field. \
@@ -255,22 +401,53 @@ fn matches_name(column: &TableColumn, name: &str) -> bool {
 
 /// Look up a dot-separated `path` in `row`. A key that itself contains dots
 /// is matched before the path is split.
-fn lookup<'a>(row: &'a Value, path: &str) -> Option<&'a Value> {
+fn get<'a>(row: &'a Value, column: &TableColumn) -> Option<&'a Value> {
+    lookup(row, &column.path, column.loose)
+}
+
+/// `loose` also matches keys that differ only in case or `_`/`-`.
+fn lookup<'a>(row: &'a Value, path: &str, loose: bool) -> Option<&'a Value> {
     if let Some(v) = row.get(path) {
         return Some(v);
     }
     let mut current = row;
     for segment in path.split('.') {
-        current = current.get(segment)?;
+        current = if loose {
+            field(current, segment)?
+        } else {
+            current.get(segment)?
+        };
     }
     Some(current)
 }
 
+/// `value[name]`, falling back to a key that differs only in case or
+/// `_`/`-` separators so `date_sent` finds `dateSent`.
+fn field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    if let Some(v) = value.get(name) {
+        return Some(v);
+    }
+    let wanted = normalize_key(name);
+    value
+        .as_object()?
+        .iter()
+        .find(|(k, _)| normalize_key(k) == wanted)
+        .map(|(_, v)| v)
+}
+
+/// Lowercased with `_`/`-` removed, so `date_sent` and `dateSent` compare equal.
+fn normalize_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 fn cell(row: &Value, column: &TableColumn) -> String {
-    let Some(value) = lookup(row, &column.path) else {
+    let Some(value) = get(row, column) else {
         return String::new();
     };
-    let text = crate::formatter::value_to_cell(value);
+    let text = one_line(&crate::formatter::value_to_cell(value));
     match column.format {
         Some(CellFormat::Date) => shorten_to_date(&text).unwrap_or(text),
         None => text,
@@ -285,14 +462,6 @@ fn shorten_to_date(text: &str) -> Option<String> {
         _ => b.is_ascii_digit(),
     });
     is_date.then(|| date.to_string())
-}
-
-fn truncate(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(width.saturating_sub(1)).collect();
-    format!("{kept}…")
 }
 
 fn pad(text: &str, width: usize, align: Align) -> String {
@@ -313,29 +482,42 @@ pub(crate) fn render(
     value: &Value,
     columns: &[TableColumn],
     emit_header: bool,
-    page_widths: Option<&mut Option<Vec<usize>>>,
+    page_widths: Option<&mut Option<Vec<Option<usize>>>>,
+) -> Option<String> {
+    render_styled(
+        value,
+        columns,
+        emit_header,
+        page_widths,
+        TableStyle::detect(),
+    )
+}
+
+fn render_styled(
+    value: &Value,
+    columns: &[TableColumn],
+    emit_header: bool,
+    page_widths: Option<&mut Option<Vec<Option<usize>>>>,
+    style: TableStyle,
 ) -> Option<String> {
     match value {
         Value::Array(items) => {
             let rows = page_rows(items, columns).unwrap_or_else(|| items.iter().collect());
-            Some(render_rows(&rows, columns, emit_header, page_widths))
+            Some(render_rows(&rows, columns, emit_header, page_widths, style))
         }
-        Value::Object(obj) => {
+        Value::Object(_) => {
             // A record with its own array fields (e.g. `tags`) is still a
             // record, not a list envelope.
-            if columns.iter().any(|c| lookup(value, &c.path).is_some()) {
+            if columns.iter().any(|c| get(value, c).is_some()) {
                 return Some(render_record(value, columns));
             }
             if let Some((_, rows)) = crate::formatter::extract_items(value) {
                 let rows: Vec<&Value> = rows.iter().collect();
-                return Some(render_rows(&rows, columns, emit_header, page_widths));
+                return Some(render_rows(&rows, columns, emit_header, page_widths, style));
             }
             // A list envelope whose page came back empty.
-            if obj
-                .values()
-                .any(|v| matches!(v, Value::Array(a) if a.is_empty()))
-            {
-                return Some(render_rows(&[], columns, emit_header, page_widths));
+            if crate::formatter::list_field(value).is_some_and(|(_, a)| a.is_empty()) {
+                return Some(render_rows(&[], columns, emit_header, page_widths, style));
             }
             None
         }
@@ -358,7 +540,7 @@ fn page_rows<'a>(items: &'a [Value], columns: &[TableColumn]) -> Option<Vec<&'a 
                 parsed_pages += 1;
                 rows.extend(page);
             }
-            Value::Object(_) if !columns.iter().any(|c| lookup(item, &c.path).is_some()) => {
+            Value::Object(_) if !columns.iter().any(|c| get(item, c).is_some()) => {
                 // A page without a row list (e.g. `{"next": null}`) adds no rows.
                 if let Some((_, page)) = crate::formatter::extract_items(item) {
                     parsed_pages += 1;
@@ -371,11 +553,47 @@ fn page_rows<'a>(items: &'a [Value], columns: &[TableColumn]) -> Option<Vec<&'a 
     (parsed_pages > 0).then_some(rows)
 }
 
+/// Keep only `columns` of each record in `value`, for non-table formats.
+/// A list (an array, a list envelope, or `--page-all` pages) becomes an
+/// array of trimmed records; a single record becomes one trimmed object.
+/// Fields are keyed by the name the user asked for; missing ones are null.
+pub(crate) fn project(value: &Value, columns: &[TableColumn]) -> Value {
+    let rows: Option<Vec<&Value>> = match value {
+        Value::Array(items) => {
+            Some(page_rows(items, columns).unwrap_or_else(|| items.iter().collect()))
+        }
+        Value::Object(_) if !columns.iter().any(|c| get(value, c).is_some()) => {
+            match crate::formatter::extract_items(value) {
+                Some((_, rows)) => Some(rows.iter().collect()),
+                None if crate::formatter::list_field(value).is_some_and(|(_, a)| a.is_empty()) => {
+                    Some(Vec::new())
+                }
+                None => None,
+            }
+        }
+        Value::Object(_) => None,
+        _ => return value.clone(),
+    };
+    let record = |row: &Value| {
+        Value::Object(
+            columns
+                .iter()
+                .map(|c| (c.path.clone(), get(row, c).cloned().unwrap_or(Value::Null)))
+                .collect(),
+        )
+    };
+    match rows {
+        Some(rows) => Value::Array(rows.into_iter().map(record).collect()),
+        None => record(value),
+    }
+}
+
 fn render_rows(
     rows: &[&Value],
     columns: &[TableColumn],
     emit_header: bool,
-    page_widths: Option<&mut Option<Vec<usize>>>,
+    page_widths: Option<&mut Option<Vec<Option<usize>>>>,
+    style: TableStyle,
 ) -> String {
     if rows.is_empty() {
         // An empty page partway through a streamed table adds nothing.
@@ -393,43 +611,76 @@ fn render_rows(
     let (widths, emit_header, carried) = match page_widths {
         Some(Some(widths)) => (widths.clone(), false, true),
         Some(slot) => {
-            let widths = measure(&cells, columns);
+            let widths = fit_to_terminal(measure(&cells, columns), columns, style);
             *slot = Some(widths.clone());
             (widths, true, false)
         }
-        None => (measure(&cells, columns), emit_header, false),
+        None => (
+            fit_to_terminal(measure(&cells, columns), columns, style),
+            emit_header,
+            false,
+        ),
     };
+    // On a terminal the carried widths are a fit to it: keep to them.
+    let carried = carried && style.width.is_none();
 
+    let shown: Vec<(usize, &TableColumn, usize)> = columns
+        .iter()
+        .zip(&widths)
+        .enumerate()
+        .filter_map(|(i, (c, w))| w.map(|w| (i, c, w)))
+        .collect();
     let mut output = String::new();
-    let mut push_line = |parts: Vec<String>| {
-        let _ = writeln!(output, "{}", parts.join("  ").trim_end());
-    };
     if emit_header {
-        push_line(
-            columns
-                .iter()
-                .zip(&widths)
-                .map(|(c, w)| pad(&c.header, *w, c.align))
-                .collect(),
-        );
-        push_line(widths.iter().map(|w| "─".repeat(*w)).collect());
+        let header: Vec<String> = shown
+            .iter()
+            .map(|(_, c, w)| pad(&truncate(&c.header, *w), *w, c.align))
+            .collect();
+        let _ = writeln!(output, "{}", style.header(header.join("  ").trim_end()));
+        let rule: Vec<String> = shown.iter().map(|(_, _, w)| "─".repeat(*w)).collect();
+        let _ = writeln!(output, "{}", rule.join("  "));
+        if shown.len() < columns.len() {
+            crate::table_layout::print_note(&crate::table_layout::hidden_note(
+                shown.len(),
+                columns.len(),
+                "Use --columns to choose them, or --format json to see every field.",
+            ));
+        }
     }
     for row in &cells {
-        push_line(
-            row.iter()
-                .zip(columns.iter().zip(&widths))
-                .map(|(text, (c, w))| {
-                    let limit = if carried {
-                        c.max_width.unwrap_or(DEFAULT_MAX_WIDTH)
-                    } else {
-                        *w
-                    };
-                    pad(&truncate(text, limit), *w, c.align)
-                })
-                .collect(),
-        );
+        let parts: Vec<String> = shown
+            .iter()
+            .map(|(i, c, w)| {
+                let limit = if carried {
+                    c.max_width.unwrap_or(DEFAULT_MAX_WIDTH)
+                } else {
+                    *w
+                };
+                pad(&truncate(&row[*i], limit), *w, c.align)
+            })
+            .collect();
+        let _ = writeln!(output, "{}", parts.join("  ").trim_end());
     }
     output
+}
+
+/// Fit measured widths to the terminal. Declared columns keep their order
+/// as priority, so the last ones are hidden first.
+fn fit_to_terminal(
+    widths: Vec<usize>,
+    columns: &[TableColumn],
+    style: TableStyle,
+) -> Vec<Option<usize>> {
+    let Some(available) = style.width else {
+        return widths.into_iter().map(Some).collect();
+    };
+    let fits: Vec<ColumnFit> = widths
+        .iter()
+        .zip(columns)
+        .enumerate()
+        .map(|(rank, (w, c))| ColumnFit::shrinkable(*w, c.header.chars().count(), rank))
+        .collect();
+    crate::table_layout::fit(&fits, available)
 }
 
 fn measure(cells: &[Vec<String>], columns: &[TableColumn]) -> Vec<usize> {
@@ -683,6 +934,135 @@ columns:
             ["NAME", "V", "STAGE", "ROWS", "CREATED", "datasetId"]
         );
         assert_eq!(spec.select(Some("all")).unwrap(), None);
+    }
+
+    #[test]
+    fn empty_field_spec_defaults_to_every_field_and_picks_ad_hoc_fields() {
+        let spec = TableSpec::from_fields(&[]);
+        assert_eq!(spec.select(None).unwrap(), None);
+        assert_eq!(spec.select(Some("all")).unwrap(), None);
+        let cols = spec.select(Some("sid, date_sent")).unwrap().unwrap();
+        let paths: Vec<&str> = cols.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["sid", "date_sent"]);
+        assert!(spec.select(Some("+sid")).is_err());
+        assert!(spec.select(Some("-sid")).is_err());
+    }
+
+    #[test]
+    fn field_spec_defaults_to_declared_fields_and_lists_them_in_help() {
+        let spec = TableSpec::from_fields(&["sid".to_string(), "date_sent".to_string()]);
+        let defaults: Vec<String> = spec
+            .select(None)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        assert_eq!(defaults, ["sid", "date_sent"]);
+        assert_eq!(spec.select(Some("all")).unwrap(), None);
+        assert_eq!(
+            spec.columns_help(),
+            "Fields to show, comma-separated, or `all`. Default: sid, date_sent"
+        );
+        assert_eq!(
+            TableSpec::from_fields(&[]).columns_help(),
+            "Fields to show, comma-separated, or `all`. Default: every field"
+        );
+    }
+
+    #[test]
+    fn field_spec_rejects_fields_the_response_does_not_have() {
+        let mut spec = TableSpec::from_fields(&[]);
+        spec.known_fields = Some(KnownFields {
+            fields: vec!["sid".into(), "to".into(), "tags".into()],
+            envelope: vec!["meta".into()],
+        });
+        assert!(spec.select(Some("sid,TO,tags.campaign,meta")).is_ok());
+        assert_eq!(
+            spec.select(Some("dateSent,to")).unwrap_err(),
+            "--properties: unknown field `dateSent`. Fields: sid, to, tags"
+        );
+        assert!(spec.select(Some("all")).is_ok());
+        // Without a known field list every name is accepted.
+        assert!(TableSpec::from_fields(&[]).select(Some("anything")).is_ok());
+        // `x-fern-cli-table` columns still accept undeclared field paths.
+        let mut declared = datasets_spec();
+        declared.known_fields = Some(KnownFields {
+            fields: vec!["name".into()],
+            envelope: Vec::new(),
+        });
+        assert!(declared.select(Some("undeclared")).is_ok());
+    }
+
+    #[test]
+    fn project_trims_records_lists_and_pages() {
+        let cols = TableSpec::from_fields(&[])
+            .select(Some("sid,date_sent"))
+            .unwrap()
+            .unwrap();
+        let record = json!({"sid": "SM1", "dateSent": "d1", "body": "hi", "tags": ["a"]});
+        assert_eq!(
+            project(&record, &cols),
+            json!({"sid": "SM1", "date_sent": "d1"})
+        );
+        let envelope = json!({"meta": {"page": 0}, "messages": [record.clone(), {"sid": "SM2"}]});
+        assert_eq!(
+            project(&envelope, &cols),
+            json!([{"sid": "SM1", "date_sent": "d1"}, {"sid": "SM2", "date_sent": null}])
+        );
+        let empty = json!({"meta": {}, "messages": []});
+        assert_eq!(project(&empty, &cols), json!([]));
+        let pages = json!([[record.clone()], {"messages": [{"sid": "SM3"}]}]);
+        assert_eq!(
+            project(&pages, &cols),
+            json!([{"sid": "SM1", "date_sent": "d1"}, {"sid": "SM3", "date_sent": null}])
+        );
+        assert_eq!(project(&json!("text"), &cols), json!("text"));
+    }
+
+    #[test]
+    fn lookup_matches_across_case_and_separators_only_when_loose() {
+        let row =
+            json!({"dateSent": "2024-01-01", "error-code": 30003, "sub": {"ApiVersion": "v1"}});
+        assert_eq!(lookup(&row, "date_sent", true), Some(&json!("2024-01-01")));
+        assert_eq!(lookup(&row, "DATESENT", true), Some(&json!("2024-01-01")));
+        assert_eq!(lookup(&row, "error_code", true), Some(&json!(30003)));
+        assert_eq!(lookup(&row, "sub.api_version", true), Some(&json!("v1")));
+        assert_eq!(lookup(&row, "missing", true), None);
+        let exact = json!({"date_sent": 1, "dateSent": 2});
+        assert_eq!(lookup(&exact, "dateSent", true), Some(&json!(2)));
+        assert_eq!(lookup(&row, "date_sent", false), None);
+        assert_eq!(lookup(&row, "dateSent", false), Some(&json!("2024-01-01")));
+        // `x-fern-cli-table` columns keep exact matching.
+        let declared = TableSpec::from_yaml(
+            &serde_yaml::from_str("columns: [{ header: SENT, path: date_sent }]").unwrap(),
+        )
+        .unwrap();
+        assert!(declared
+            .select(None)
+            .unwrap()
+            .unwrap()
+            .iter()
+            .all(|c| !c.loose));
+        assert!(declared
+            .select(Some("dateSent"))
+            .unwrap()
+            .unwrap()
+            .iter()
+            .all(|c| !c.loose));
+    }
+
+    #[test]
+    fn ad_hoc_fields_render_from_list_envelope() {
+        let cols = TableSpec::from_fields(&[])
+            .select(Some("sid,date_sent"))
+            .unwrap()
+            .unwrap();
+        let page = json!({"messages": [{"sid": "SM1", "dateSent": "d1", "body": "hi"}], "meta": {"page": 0}});
+        let out = render(&page, &cols, true, None).unwrap();
+        assert!(out.contains("sid") && out.contains("date_sent"), "{out}");
+        assert!(out.contains("SM1") && out.contains("d1"), "{out}");
+        assert!(!out.contains("hi"), "{out}");
     }
 
     #[test]

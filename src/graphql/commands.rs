@@ -51,8 +51,11 @@ pub fn build_cli(doc: &RestDescription) -> Command {
         .arg(
             clap::Arg::new("format")
                 .long("format")
-                .help("Output format: json, table, yaml, csv, raw, jsonl. Default: table when stdout is a TTY, json when piped. Override default with <NAME>_OUTPUT env var. raw emits unmodified server response bytes. jsonl emits one compact JSON value per line (NDJSON).")
-                .value_name("FORMAT")
+                .help(format!(
+                    "Output format. Default: table in a terminal, json when piped; set {}_OUTPUT to change it. raw prints the server's response bytes unchanged. jsonl prints one JSON value per line.",
+                    crate::text::env_var_prefix(&doc.name)
+                ))
+                .value_name("json|table|yaml|csv|raw|jsonl")
                 .global(true),
         )
         .arg(
@@ -109,7 +112,7 @@ pub fn build_cli(doc: &RestDescription) -> Command {
 /// Returns None if the resource has no methods or sub-resources.
 fn build_resource_command(name: &str, resource: &RestResource) -> Option<Command> {
     let mut cmd = Command::new(name.to_string())
-        .about(format!("Operations on '{name}'"))
+        .about(crate::openapi::commands::generic_group_about(name))
         .subcommand_required(true)
         .arg_required_else_help(true);
 

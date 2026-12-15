@@ -1196,6 +1196,13 @@ impl OAuth2TokenProvider {
     }
 }
 
+/// A source that resolves, or is configured but could not be read (a denied
+/// keyring prompt). Only for the sources this provider builds itself, whose
+/// closures just return a value already read.
+fn holds_value(source: &AuthCredentialSource) -> bool {
+    !matches!(source.try_resolve(), Ok(None))
+}
+
 fn grant_credential_envs(grant: &OAuth2Grant) -> (&str, &str, Option<&str>) {
     match grant {
         OAuth2Grant::ClientCredentials {
@@ -1267,6 +1274,62 @@ impl AuthProvider for OAuth2TokenProvider {
                 format!("{refresh_token_env} environment variable"),
             ],
         }
+    }
+
+    /// The sources [`credential_slots`](Self::credential_slots) reports that
+    /// hold a value. The trait default named every declared env var, so a
+    /// 401 on a sibling scheme listed `OAUTH_CLIENT_ID environment variable`
+    /// for a user who had never set it.
+    fn populated_credential_hints(&self) -> Vec<String> {
+        let slots = self.credential_slots();
+        let mut hints: Vec<String> = slots
+            .required
+            .iter()
+            .flatten()
+            .chain(&slots.alternatives)
+            .filter(|source| holds_value(source))
+            .flat_map(|source| source.credential_hints())
+            .collect();
+        // The slots inventory the token request; a refresh request can read
+        // env vars of its own.
+        let refresh_endpoint = self
+            .contract
+            .as_ref()
+            .and_then(|c| c.refresh_endpoint.as_ref());
+        if let Some(refresh_endpoint) = refresh_endpoint {
+            for var in refresh_endpoint.required_env_vars() {
+                let hint = format!("{var} environment variable");
+                if !hints.contains(&hint) && holds_value(&AuthCredentialSource::from_env(var)) {
+                    hints.push(hint);
+                }
+            }
+        }
+        hints
+    }
+
+    /// The first source holding a value in each slot (the one the resolvers
+    /// read), plus a cached token, which is sent in preference to a fetch.
+    fn sent_credential_hints(&self, _endpoint: &EndpointAuthMetadata) -> Vec<String> {
+        let slots = self.credential_slots();
+        slots
+            .required
+            .iter()
+            .filter_map(|slot| slot.iter().find(|source| holds_value(source)))
+            .chain(
+                slots
+                    .alternatives
+                    .iter()
+                    .filter(|source| holds_value(source)),
+            )
+            .flat_map(|source| source.credential_hints())
+            .collect()
+    }
+
+    fn shadows_credentials(&self, _endpoint: &EndpointAuthMetadata) -> bool {
+        self.credential_slots()
+            .required
+            .iter()
+            .any(|slot| slot.iter().filter(|source| holds_value(source)).count() > 1)
     }
 
     fn credential_slots(&self) -> CredentialSlots {

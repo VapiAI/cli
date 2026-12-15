@@ -477,6 +477,322 @@ fn edit_distance(a: &str, b: &str) -> usize {
     previous[b.len()]
 }
 
+/// Describe one pattern without the character-set aside, for use inside
+/// parentheses: "AC followed by 32 hexadecimal characters".
+pub fn describe_pattern_brief(pattern: &str) -> String {
+    let described = describe_patterns(&[pattern]);
+    if described.contains('`') {
+        return described;
+    }
+    described.replace(" (0-9, a-f)", "")
+}
+
+/// Describe several alternative patterns in one phrase. Patterns that differ
+/// only in a literal prefix share their tail: "AC or SK followed by 32 ...",
+/// and so do the branches of a literal group like `^(SM|MM)...$`.
+/// Untranslatable patterns are shown verbatim.
+pub fn describe_patterns(patterns: &[&str]) -> String {
+    let parsed: Vec<Option<Vec<Vec<String>>>> = patterns
+        .iter()
+        .map(|p| {
+            expand_alternatives(p)?
+                .iter()
+                .map(|e| pattern_parts(e))
+                .collect()
+        })
+        .collect();
+    if let Some(all) = parsed.iter().cloned().collect::<Option<Vec<_>>>() {
+        if let Some(shared) = shared_tail(&all.concat()) {
+            return shared;
+        }
+    }
+    let described: Vec<String> = patterns
+        .iter()
+        .zip(parsed)
+        .map(|(raw, parts)| match parts {
+            Some(parts) => shared_tail(&parts).unwrap_or_else(|| {
+                let each: Vec<String> =
+                    parts.iter().map(|p| unquote(&p.join(" followed by "))).collect();
+                join_or(&each.iter().map(String::as_str).collect::<Vec<_>>())
+            }),
+            None => format!("a value matching `{raw}`"),
+        })
+        .collect();
+    join_or(&described.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// "AC or SK followed by ..." when every described pattern is a literal head
+/// followed by the same tail.
+fn shared_tail(all: &[Vec<String>]) -> Option<String> {
+    if all.len() < 2 {
+        return None;
+    }
+    let tail = &all[0][1..];
+    if tail.is_empty() || !all.iter().all(|p| &p[1..] == tail) {
+        return None;
+    }
+    let heads: Vec<&str> = all
+        .iter()
+        .map(|p| {
+            (p[0].len() > 1 && p[0].starts_with('"') && p[0].ends_with('"'))
+                .then_some(p[0].as_str())
+        })
+        .collect::<Option<_>>()?;
+    let mut out = vec![join_or(&heads)];
+    out.extend(tail.iter().cloned());
+    Some(unquote(&out.join(" followed by ")))
+}
+
+/// One pattern per branch of each literal group, e.g. `^(SM|MM)x$` becomes
+/// `^SMx$` and `^MMx$`. `None` for groups that aren't plain literal choices.
+fn expand_alternatives(pattern: &str) -> Option<Vec<String>> {
+    let Some(open) = pattern.find('(') else {
+        return Some(vec![pattern.to_string()]);
+    };
+    let (prefix, rest) = pattern.split_at(open);
+    if prefix.ends_with('\\') || prefix.contains('[') {
+        return None;
+    }
+    let close = rest.find(')')?;
+    let inner = &rest[1..close];
+    let inner = inner.strip_prefix("?:").unwrap_or(inner);
+    let after = &rest[close + 1..];
+    let literal = |alt: &str| {
+        !alt.is_empty()
+            && alt
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+    };
+    if matches!(after.chars().next(), Some('?' | '*' | '+' | '{'))
+        || !inner.split('|').all(literal)
+    {
+        return None;
+    }
+    let tails = expand_alternatives(after)?;
+    Some(
+        inner
+            .split('|')
+            .flat_map(|alt| tails.iter().map(move |t| format!("{prefix}{alt}{t}")))
+            .collect(),
+    )
+}
+
+fn join_or(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
+}
+
+fn unquote(s: &str) -> String {
+    s.replace('"', "")
+}
+
+/// Split a pattern into described pieces. Literal runs are kept in quotes so
+/// `describe_patterns` can tell them apart; `describe_pattern` strips them.
+///
+/// A pattern that is only anchored at the start, or whose tail is an opaque
+/// character set (`[a-hjkmnp-z0-9]{25}`), is described by its literal prefix
+/// alone: "a value starting with comms_message_".
+fn pattern_parts(pattern: &str) -> Option<Vec<String>> {
+    let body = pattern.strip_prefix('^')?;
+    let (body, anchored) = match body.strip_suffix('$') {
+        Some(b) if !b.ends_with('\\') => (b, true),
+        _ => (body, false),
+    };
+    let parts = parse_parts(body)?;
+    if !anchored || parts.iter().any(|p| p.contains(" from `")) {
+        match parts.first().filter(|p| p.starts_with('"')) {
+            Some(lit) => return Some(vec![format!("a value starting with {lit}")]),
+            None if !anchored => return None,
+            None => {}
+        }
+    }
+    Some(parts)
+}
+
+fn parse_parts(body: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = body.chars().collect();
+    let mut parts: Vec<String> = Vec::new();
+    let mut literal = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let (class, next) = match chars[i] {
+            '[' => {
+                let end = chars[i..].iter().position(|c| *c == ']')? + i;
+                (Some(class_set(&chars[i + 1..end])?), end + 1)
+            }
+            '\\' => match chars.get(i + 1)? {
+                'd' => (Some(class_set(&['0', '-', '9'])?), i + 2),
+                c if c.is_ascii_punctuation() => {
+                    literal.push(*c);
+                    i += 2;
+                    continue;
+                }
+                _ => return None,
+            },
+            c if c.is_ascii_alphanumeric() || "-_:/@".contains(c) => {
+                if quantifier(&chars, i + 1)?.is_some() {
+                    (Some(vec![c]), i + 1)
+                } else {
+                    literal.push(c);
+                    i += 1;
+                    continue;
+                }
+            }
+            _ => return None,
+        };
+        let (count, after) = quantifier(&chars, next)?.unwrap_or(((1, Some(1)), next));
+        if !literal.is_empty() {
+            parts.push(format!("\"{}\"", std::mem::take(&mut literal)));
+        }
+        parts.push(describe_class(&class?, count));
+        i = after;
+    }
+    if !literal.is_empty() {
+        parts.push(format!("\"{literal}\""));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts)
+}
+
+/// The count after position `i`: `Ok(None)` when there is no quantifier,
+/// `None` when the quantifier can't be described.
+#[allow(clippy::type_complexity)]
+fn quantifier(chars: &[char], i: usize) -> Option<Option<((usize, Option<usize>), usize)>> {
+    match chars.get(i) {
+        Some('+') => Some(Some(((1, None), i + 1))),
+        Some('*') => Some(Some(((0, None), i + 1))),
+        Some('?') => Some(Some(((0, Some(1)), i + 1))),
+        Some('{') => {
+            let end = chars[i..].iter().position(|c| *c == '}')? + i;
+            let inner: String = chars[i + 1..end].iter().collect();
+            let (min, max) = match inner.split_once(',') {
+                None => {
+                    let n = inner.trim().parse().ok()?;
+                    (n, Some(n))
+                }
+                Some((a, b)) => (
+                    a.trim().parse().ok()?,
+                    if b.trim().is_empty() {
+                        None
+                    } else {
+                        Some(b.trim().parse().ok()?)
+                    },
+                ),
+            };
+            Some(Some(((min, max), end + 1)))
+        }
+        _ => Some(None),
+    }
+}
+
+fn class_set(inner: &[char]) -> Option<Vec<char>> {
+    if inner.first() == Some(&'^') || inner.is_empty() {
+        return None;
+    }
+    let mut set = Vec::new();
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == '\\' {
+            let c = *inner.get(i + 1)?;
+            if c == 'd' {
+                set.extend('0'..='9');
+            } else if c.is_ascii_punctuation() {
+                set.push(c);
+            } else {
+                return None;
+            }
+            i += 2;
+        } else if i + 2 < inner.len() && inner[i + 1] == '-' {
+            if inner[i + 2] == '\\' {
+                return None;
+            }
+            let (a, b) = (inner[i], inner[i + 2]);
+            if a > b {
+                return None;
+            }
+            set.extend(a..=b);
+            i += 3;
+        } else {
+            set.push(inner[i]);
+            i += 1;
+        }
+    }
+    set.sort_unstable();
+    set.dedup();
+    Some(set)
+}
+
+fn describe_class(set: &[char], (min, max): (usize, Option<usize>)) -> String {
+    let range = |a: char, b: char| (a..=b).collect::<Vec<char>>();
+    let union = |sets: &[Vec<char>]| {
+        let mut all: Vec<char> = sets.concat();
+        all.sort_unstable();
+        all.dedup();
+        all
+    };
+    let (digits, lower, upper) = (range('0', '9'), range('a', 'z'), range('A', 'Z'));
+    let (hex_lower, hex_upper) = (range('a', 'f'), range('A', 'F'));
+    let named: &[(Vec<char>, &str, &str)] = &[
+        (digits.clone(), "digit", "digits"),
+        (
+            union(&[digits.clone(), hex_lower.clone(), hex_upper]),
+            "hexadecimal character (0-9, a-f)",
+            "hexadecimal characters (0-9, a-f)",
+        ),
+        (
+            union(&[digits.clone(), hex_lower]),
+            "lowercase hexadecimal character (0-9, a-f)",
+            "lowercase hexadecimal characters (0-9, a-f)",
+        ),
+        (lower.clone(), "lowercase letter", "lowercase letters"),
+        (upper.clone(), "uppercase letter", "uppercase letters"),
+        (union(&[lower.clone(), upper.clone()]), "letter", "letters"),
+        (
+            union(&[lower.clone(), upper.clone(), digits.clone()]),
+            "letter or digit",
+            "letters or digits",
+        ),
+        (
+            union(&[lower, upper, digits, vec!['_']]),
+            "letter, digit or underscore",
+            "letters, digits or underscores",
+        ),
+    ];
+    let (one, many) = match named.iter().find(|(s, _, _)| s.as_slice() == set) {
+        Some((_, one, many)) => (one.to_string(), many.to_string()),
+        None if set.len() == 1 => (
+            format!("\"{}\"", set[0]),
+            format!("\"{}\" characters", set[0]),
+        ),
+        None => {
+            let listed: String = set.iter().collect();
+            (
+                format!("character from `{listed}`"),
+                format!("characters from `{listed}`"),
+            )
+        }
+    };
+    let article = match one.chars().next() {
+        Some('"') => "",
+        Some('a' | 'e' | 'i' | 'o' | 'u') => "an",
+        _ => "a",
+    };
+    match (min, max) {
+        (1, Some(1)) => format!("{article} {one}").trim().to_string(),
+        (0, Some(1)) => format!("an optional {one}"),
+        (n, Some(m)) if n == m => format!("{n} {many}"),
+        (0, None) => format!("any number of {many}"),
+        (1, None) => format!("one or more {many}"),
+        (n, None) => format!("at least {n} {many}"),
+        (n, Some(m)) => format!("{n} to {m} {many}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,5 +1160,78 @@ mod nearest_tests {
             nearest("accountsid", vec!["Account-Sid".to_string()]).as_deref(),
             Some("Account-Sid"),
         );
+    }
+}
+
+#[cfg(test)]
+mod describe_pattern_tests {
+    use super::*;
+
+    #[test]
+    fn describes_twilio_sid_patterns() {
+        assert_eq!(
+            describe_patterns(&["^AC[0-9a-fA-F]{32}$"]),
+            "AC followed by 32 hexadecimal characters (0-9, a-f)"
+        );
+        assert_eq!(
+            describe_patterns(&["^AC[0-9a-fA-F]{32}$", "^SK[0-9a-fA-F]{32}$"]),
+            "AC or SK followed by 32 hexadecimal characters (0-9, a-f)"
+        );
+    }
+
+    #[test]
+    fn describes_counts_and_classes() {
+        assert_eq!(describe_patterns(&["^[0-9]{4,6}$"]), "4 to 6 digits");
+        assert_eq!(
+            describe_patterns(&["^[a\\-z]{8}$"]),
+            "8 characters from `-az`"
+        );
+        assert_eq!(describe_patterns(&["^\\d+$"]), "one or more digits");
+        assert_eq!(
+            describe_patterns(&["^sk_[a-zA-Z0-9]{24,}$"]),
+            "sk_ followed by at least 24 letters or digits"
+        );
+    }
+
+    #[test]
+    fn falls_back_for_complex_patterns() {
+        assert_eq!(
+            describe_patterns(&["^(AC|SK).+$"]),
+            "a value matching `^(AC|SK).+$`"
+        );
+        assert_eq!(
+            describe_patterns(&["AC[0-9]{2}"]),
+            "a value matching `AC[0-9]{2}`"
+        );
+        assert_eq!(
+            describe_patterns(&["^AC[0-9a-fA-F]{32}$", "^(a|b)+$"]),
+            "AC followed by 32 hexadecimal characters (0-9, a-f) or a value matching `^(a|b)+$`"
+        );
+    }
+
+    #[test]
+    fn describes_literal_groups() {
+        assert_eq!(
+            describe_patterns(&["^(SM|MM)[0-9a-fA-F]{32}$"]),
+            "SM or MM followed by 32 hexadecimal characters (0-9, a-f)"
+        );
+        assert_eq!(
+            describe_pattern_brief("^(?:SM|MM)[0-9a-fA-F]{32}$"),
+            "SM or MM followed by 32 hexadecimal characters"
+        );
+        assert_eq!(describe_patterns(&["^(a|b)$"]), "a or b");
+    }
+
+    #[test]
+    fn describes_opaque_ids_by_prefix() {
+        assert_eq!(
+            describe_patterns(&["^comms_message_[0-7][a-hjkmnpqrstv-z0-9]{25,34}"]),
+            "a value starting with comms_message_"
+        );
+        assert_eq!(
+            describe_patterns(&["^mem_store_[0-7][a-hjkmnpqrstv-z0-9]{25}$"]),
+            "a value starting with mem_store_"
+        );
+        assert_eq!(describe_patterns(&["^[0-7]{3}"]), "a value matching `^[0-7]{3}`");
     }
 }

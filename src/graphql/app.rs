@@ -299,6 +299,10 @@ impl AppContext {
             query: None,
             table_columns: None,
             table_page_widths: Default::default(),
+            confirmation: None,
+            projection: None,
+            list_path: None,
+            record: false,
         };
 
         // Programmatic execution from custom command handlers honors the

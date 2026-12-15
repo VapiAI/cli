@@ -108,6 +108,17 @@ pub enum AuthCredentialSource {
 }
 
 impl AuthCredentialSource {
+    /// The half of an HTTP Basic credential the scheme omits (`omit: true`):
+    /// always sent as `""` and never collected, stored or prompted for.
+    pub fn omitted() -> Self {
+        AuthCredentialSource::Literal(String::new())
+    }
+
+    /// Whether this is an [`omitted`](Self::omitted) Basic half.
+    pub fn is_omitted(&self) -> bool {
+        matches!(self, AuthCredentialSource::Literal(value) if value.is_empty())
+    }
+
     pub fn from_env(var_name: impl Into<String>) -> Self {
         AuthCredentialSource::Env(var_name.into())
     }
@@ -327,22 +338,20 @@ impl AuthCredentialSource {
     /// exist. Naming only what actually resolved makes the message true, and
     /// lets the caller decide whether shadowing is even possible.
     ///
-    /// Resolution cost is paid only on the error path. `Cli` sources always
-    /// report empty (they resolve post-finalize, so `try_resolve` cannot see
-    /// them) and `Closure` sources are reported without invoking the closure —
-    /// re-running it here could have side effects, and it has already run
-    /// during `apply()`.
+    /// Resolution cost is paid only on the error path. A `Cli` source reports
+    /// empty: [`finalize`](Self::finalize) turns every flag that was passed
+    /// into a hinted `Closure`, so one still `Cli` was not given. Hinted
+    /// closures (passed flags, a profile's client id, a cached token) are
+    /// built around a value and reported without invoking them; unhinted
+    /// ones are user resolvers, invoked like any other source.
     pub fn populated_credential_hints(&self) -> Vec<String> {
         match self {
             AuthCredentialSource::Chain(sources) => sources
                 .iter()
                 .flat_map(|s| s.populated_credential_hints())
                 .collect(),
-            // Can't be checked here without side effects or post-finalize
-            // state; keep them so the user still sees a source they can use.
-            AuthCredentialSource::Cli(_) | AuthCredentialSource::Closure(_, Some(_)) => {
-                self.credential_hints()
-            }
+            AuthCredentialSource::Cli(_) => Vec::new(),
+            AuthCredentialSource::Closure(_, Some(_)) => self.credential_hints(),
             // `try_resolve` rather than `resolve`: a keyring entry that exists
             // but could not be read (denied prompt) is *configured*, and saying
             // otherwise would send the user looking in the wrong place.
@@ -351,6 +360,34 @@ impl AuthCredentialSource {
                 Ok(None) => Vec::new(),
             },
         }
+    }
+
+    /// The hints of the source [`try_resolve`](Self::try_resolve) takes the
+    /// value from: the first one in a chain that resolves. An omitted `--flag`
+    /// still has a hint, so the chain checks values, not hints.
+    pub fn sent_credential_hints(&self) -> Vec<String> {
+        match self {
+            AuthCredentialSource::Chain(sources) => sources
+                .iter()
+                .find(|s| matches!(s.try_resolve(), Ok(Some(_))))
+                .map(|s| s.sent_credential_hints())
+                .unwrap_or_default(),
+            _ => self.populated_credential_hints(),
+        }
+    }
+
+    /// Whether more than one source in this chain holds a value, so the
+    /// first is shadowing the rest. Unhinted closures (user resolvers) are
+    /// not counted: they are not invoked just to answer this.
+    pub fn is_shadowed(&self) -> bool {
+        fn count(source: &AuthCredentialSource) -> usize {
+            match source {
+                AuthCredentialSource::Chain(sources) => sources.iter().map(count).sum(),
+                AuthCredentialSource::Closure(_, None) => 0,
+                other => usize::from(!other.populated_credential_hints().is_empty()),
+            }
+        }
+        count(self) > 1
     }
 
     /// Recursively collect every CLI arg name this source references.
@@ -391,7 +428,18 @@ impl AuthCredentialSource {
     /// Pass-through for non-`Cli` variants. Recurses into `Chain`.
     pub fn finalize(self, matches: &Arc<clap::ArgMatches>) -> Self {
         match self {
+            // A flag that was not passed stays `Cli`, which resolves to
+            // nothing but keeps its hint, so `populated_credential_hints` can
+            // tell a given flag from an omitted one without running a closure.
             AuthCredentialSource::Cli(name) => {
+                let given = matches
+                    .try_get_one::<String>(&name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| !v.is_empty());
+                if !given {
+                    return AuthCredentialSource::Cli(name);
+                }
                 let m = Arc::clone(matches);
                 let hint = format!("--{name} flag");
                 AuthCredentialSource::Closure(
@@ -1146,5 +1194,39 @@ mod tests {
         let matches = Arc::new(cmd.try_get_matches_from(vec!["test"]).unwrap());
         let s = AuthCredentialSource::cli("api-token").finalize(&matches);
         assert_eq!(s.credential_hints(), vec!["--api-token flag"]);
+    }
+
+    fn token_flag_matches(args: &[&str]) -> Arc<clap::ArgMatches> {
+        let cmd = clap::Command::new("test")
+            .arg(clap::Arg::new("api-token").long("api-token").num_args(1));
+        Arc::new(cmd.try_get_matches_from(args).unwrap())
+    }
+
+    #[test]
+    fn omitted_flag_is_not_populated_and_not_sent() {
+        let s = AuthCredentialSource::any([
+            AuthCredentialSource::cli("api-token"),
+            AuthCredentialSource::literal("from-literal"),
+        ])
+        .finalize(&token_flag_matches(&["test"]));
+        assert!(!s
+            .populated_credential_hints()
+            .contains(&"--api-token flag".to_string()));
+        assert!(s.sent_credential_hints().is_empty());
+        assert!(!s.is_shadowed());
+    }
+
+    #[test]
+    fn passed_flag_is_populated_sent_and_counts_toward_shadowing() {
+        // Unique name: no other test reads or writes it.
+        std::env::set_var("__FERN_TEST_FLAG_SHADOW_ENV", "from-env");
+        let s = AuthCredentialSource::any([
+            AuthCredentialSource::cli("api-token"),
+            AuthCredentialSource::from_env("__FERN_TEST_FLAG_SHADOW_ENV"),
+        ])
+        .finalize(&token_flag_matches(&["test", "--api-token", "t"]));
+        assert_eq!(s.sent_credential_hints(), vec!["--api-token flag"]);
+        assert!(s.is_shadowed());
+        std::env::remove_var("__FERN_TEST_FLAG_SHADOW_ENV");
     }
 }

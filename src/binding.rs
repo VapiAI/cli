@@ -150,6 +150,18 @@ pub trait Binding: Send + Sync {
     ) {
     }
 
+    /// Receive the server variables and the server-URL resolver declared on
+    /// the root `CliApp` ([`CliApp::server_var`](crate::app::CliApp::server_var),
+    /// [`CliApp::server_url_resolver`](crate::app::CliApp::server_url_resolver)).
+    ///
+    /// Default: no-op. Bindings with server URLs override this.
+    fn set_root_server_routing(
+        &mut self,
+        _vars: &[crate::openapi::ServerVar],
+        _resolver: Option<crate::openapi::ServerUrlResolver>,
+    ) {
+    }
+
     /// Every operation parameter this binding accepts — one entry per
     /// spelling it answers to (wire name and, when they differ, the flag
     /// name `--help` shows), each carrying the values an enum constrains it
@@ -197,6 +209,14 @@ pub trait Binding: Send + Sync {
         _profile: Option<&'a crate::profiles::ResolvedProfile>,
     ) -> BoxFuture<'a, Result<Option<serde_json::Value>, CliError>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// The spec `pattern` of parameter `name` on the operation at `op_path`
+    /// (named as [`invoke_operation`](Self::invoke_operation) names it).
+    ///
+    /// Default: `None` — the binding has no such operation or no pattern.
+    fn parameter_pattern(&self, _op_path: &[String], _name: &str) -> Option<String> {
+        None
     }
 
     /// Parameters that look like a tenant key: ones this binding scopes most

@@ -10,8 +10,8 @@ use std::collections::HashMap;
 
 use crate::cli_args::{HELP_HEADING_OPTIONAL, HELP_HEADING_REQUEST, HELP_HEADING_REQUIRED};
 use crate::openapi::discovery::{
-    Availability, FernEnumValue, MethodParameter, MultipartField, RestDescription, RestMethod,
-    RestResource, SdkGroupInfo,
+    Availability, FernEnumValue, GroupHelp, MethodParameter, MultipartField, RestDescription,
+    RestMethod, RestResource, SdkGroupInfo,
 };
 use crate::text::{sanitize_flag_name, to_kebab_flag};
 
@@ -73,7 +73,9 @@ fn filter_resources_by_audiences(
 /// `x-fern-audiences: [public]` deliberately do NOT match — matching
 /// how the upstream importer treats audience names as identifiers.
 fn method_matches_audiences(method_audiences: &[String], active: &[String]) -> bool {
-    active.iter().any(|a| method_audiences.iter().any(|m| m == a))
+    active
+        .iter()
+        .any(|a| method_audiences.iter().any(|m| m == a))
 }
 
 /// Prepends the availability badge (e.g. `[BETA] `) to `text` when one is
@@ -87,18 +89,18 @@ fn with_availability_badge(text: &str, availability: Option<Availability>) -> St
     }
 }
 
-/// Clap id of the `--columns` flag on operations with `x-fern-cli-table`.
+/// Clap id of the picker flag: `--columns` on operations with
+/// `x-fern-cli-table`, `--properties` on other JSON operations.
 pub(crate) const TABLE_COLUMNS_ARG_ID: &str = "fern-table-columns";
 
-/// `columns`, or `table-columns` when `cmd` already has a `--columns` flag.
-fn table_columns_flag(cmd: &Command) -> &'static str {
-    let taken = |name: &str| {
-        flag_name_is_reserved(name) || cmd.get_arguments().any(|a| a.get_long() == Some(name))
-    };
-    if taken("columns") {
-        "table-columns"
+/// `name`, or `table-<name>` when `cmd` already has a flag called `name`.
+fn picker_name(cmd: &Command, name: &str) -> String {
+    let taken =
+        flag_name_is_reserved(name) || cmd.get_arguments().any(|a| a.get_long() == Some(name));
+    if taken {
+        format!("table-{name}")
     } else {
-        "columns"
+        name.to_string()
     }
 }
 
@@ -183,7 +185,10 @@ pub fn after_help_footer(binary_name: &str, doc: &RestDescription) -> String {
             "Skip TLS verification (debugging only)".into(),
         ),
         (format!("{prefix}_PROXY"), "HTTP(S) proxy URL".into()),
-        (format!("{prefix}_TIMEOUT_SECS"), "Total request timeout".into()),
+        (
+            format!("{prefix}_TIMEOUT_SECS"),
+            "Total request timeout".into(),
+        ),
         (
             ua_env,
             format!("Product token appended to the User-Agent (e.g. my-app/1.0; --{ua_flag} wins)"),
@@ -213,7 +218,10 @@ pub fn build_cli(doc: &RestDescription) -> Command {
 /// [`build_cli`], plus a bare top-level group (name and `about` only) for each
 /// of `placeholders` not already in `doc`. Lists top-level commands on TAB
 /// without parsing the specs behind them.
-pub(crate) fn build_cli_with_placeholders(doc: &RestDescription, placeholders: &[String]) -> Command {
+pub(crate) fn build_cli_with_placeholders(
+    doc: &RestDescription,
+    placeholders: &[String],
+) -> Command {
     let about_text = doc
         .title
         .clone()
@@ -235,8 +243,11 @@ pub(crate) fn build_cli_with_placeholders(doc: &RestDescription, placeholders: &
         .arg(
             clap::Arg::new("format")
                 .long("format")
-                .help("Output format: json, table, yaml, csv, raw, jsonl, http. Default: table when stdout is a TTY, json when piped. Override default with <NAME>_OUTPUT env var. raw emits unmodified server response bytes. jsonl emits one compact JSON value per line (NDJSON). http emits the full HTTP response (status line + headers + body).".replace("<NAME>", &crate::text::env_var_prefix(&doc.name)))
-                .value_name("FORMAT")
+                .help(format!(
+                    "Output format. Default: table in a terminal, json when piped; set {}_OUTPUT to change it. raw prints the server's response bytes unchanged. jsonl prints one JSON value per line. http prints the full HTTP response (status line, headers and body).",
+                    crate::text::env_var_prefix(&doc.name)
+                ))
+                .value_name(crate::formatter::FORMAT_VALUE_NAME)
                 .global(true),
         )
         .arg(
@@ -251,7 +262,8 @@ pub(crate) fn build_cli_with_placeholders(doc: &RestDescription, placeholders: &
                 .long(crate::user_agent::suffix_flag())
                 .help(format!(
                     "Product token appended to the User-Agent (e.g. my-app/1.0), so a tool built on top of this CLI can tag its traffic. Takes precedence over {}{}.",
-                    crate::text::env_var_prefix(&doc.name), crate::user_agent::suffix_env_segment()
+                    crate::text::env_var_prefix(&doc.name),
+                    crate::user_agent::suffix_env_segment()
                 ))
                 .value_name("TOKEN")
                 .global(true),
@@ -282,22 +294,31 @@ pub(crate) fn build_cli_with_placeholders(doc: &RestDescription, placeholders: &
     resource_names.dedup();
     for name in resource_names {
         let Some(resource) = doc.resources.get(name) else {
-            let about = group_about_text_for_group(
-                name,
-                &doc.groups,
-                &doc.tag_descriptions,
-                &doc.group_tag_names,
-                &doc.group_tag_operation_counts,
-                &doc.group_operation_counts,
-                &doc.tag_group_names,
-                &doc.tag_description_order,
+            let about = match doc.scoped_group_help.get(std::slice::from_ref(name)) {
+                Some(help) => help.about.clone(),
+                None => group_about_text_for_group(
+                    name,
+                    &doc.groups,
+                    &doc.tag_descriptions,
+                    &doc.group_tag_names,
+                    &doc.group_tag_operation_counts,
+                    &doc.group_operation_counts,
+                    &doc.tag_group_names,
+                    &doc.tag_description_order,
+                ),
+            };
+            root = root.subcommand(
+                Command::new(name.clone())
+                    .about(about)
+                    .subcommand_required(true),
             );
-            root = root.subcommand(Command::new(name.clone()).about(about).subcommand_required(true));
             continue;
         };
         if let Some(cmd) = build_resource_command(
             name,
+            std::slice::from_ref(name),
             resource,
+            &doc.scoped_group_help,
             &doc.groups,
             &doc.tag_descriptions,
             &doc.group_tag_names,
@@ -307,9 +328,8 @@ pub(crate) fn build_cli_with_placeholders(doc: &RestDescription, placeholders: &
             &doc.tag_description_order,
             doc.pagination_token_query_param.is_some()
                 || doc.pagination_token_response_path.is_some(),
-            &crate::text::env_var_prefix(&doc.name),
-        )
-        {
+            &doc.name,
+        ) {
             root = root.subcommand(cmd);
         }
     }
@@ -386,9 +406,8 @@ fn find_tag_description<'a>(
         // ops carry both `voices` (no description) and `pvc-voices` would be
         // announced as "Create and manage Professional Voice Clones (PVCs)",
         // naming a subset of what the group actually does.
-        let group_declares_own_name_tag = group_tags
-            .iter()
-            .any(|tag| tag_match_key(tag) == name_key);
+        let group_declares_own_name_tag =
+            group_tags.iter().any(|tag| tag_match_key(tag) == name_key);
         if group_declares_own_name_tag {
             return None;
         }
@@ -443,20 +462,146 @@ fn find_tag_description<'a>(
         }
     }
 
-    tag_descriptions
-        .get(name)
-        .or_else(|| {
-            let normalized_name = tag_match_key(name);
-            tag_descriptions
-                .iter()
-                .find(|(tag_name, _)| tag_match_key(tag_name) == normalized_name)
-                .map(|(_, description)| description)
-        })
+    tag_descriptions.get(name).or_else(|| {
+        let normalized_name = tag_match_key(name);
+        tag_descriptions
+            .iter()
+            .find(|(tag_name, _)| tag_match_key(tag_name) == normalized_name)
+            .map(|(_, description)| description)
+    })
 }
 
 /// Return the generic `about()` line for a group without usable metadata.
 pub(crate) fn generic_group_about(name: &str) -> String {
     format!("Operations on '{name}'")
+}
+
+/// Most child names listed in a derived group description before the rest
+/// are summarized as "and N more".
+const DERIVED_ABOUT_MAX_NAMES: usize = 5;
+
+/// Replaces the [`generic_group_about`] fallback on every group in the tree
+/// with a summary of what the group contains, e.g.
+/// `Manage addresses: list, fetch, create, update, delete`. Runs on the
+/// assembled tree so namespace groups see children from every spec.
+pub(crate) fn describe_generic_groups(cmd: Command) -> Command {
+    let names: Vec<String> = cmd
+        .get_subcommands()
+        .map(|sub| sub.get_name().to_string())
+        .collect();
+    let mut cmd = cmd;
+    for name in names {
+        cmd = cmd.mut_subcommand(name, describe_generic_groups);
+    }
+    let generic = generic_group_about(cmd.get_name());
+    if cmd
+        .get_about()
+        .is_none_or(|about| about.to_string() != generic)
+    {
+        return cmd;
+    }
+    match derived_group_about(&cmd) {
+        Some(about) => cmd.about(about),
+        None => cmd,
+    }
+}
+
+fn derived_group_about(cmd: &Command) -> Option<String> {
+    let children: Vec<&str> = cmd
+        .get_subcommands()
+        .filter(|sub| !sub.is_hide_set())
+        .map(|sub| sub.get_name())
+        .collect();
+    if children.is_empty() {
+        return None;
+    }
+    let mut listed = children
+        .iter()
+        .take(DERIVED_ABOUT_MAX_NAMES)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rest = children.len().saturating_sub(DERIVED_ABOUT_MAX_NAMES);
+    if rest > 0 {
+        listed.push_str(&format!(", and {rest} more"));
+    }
+    let subject = cmd.get_name().replace(['-', '_'], " ");
+    Some(format!("Manage {subject}: {listed}"))
+}
+
+/// `--help` text for top-level group `name` of a single parsed spec, from
+/// that spec's own `x-fern-groups` and root tags. `None` when the spec has
+/// nothing to say about the group.
+pub(crate) fn spec_group_help(doc: &RestDescription, name: &str) -> Option<GroupHelp> {
+    let about = group_about_text_for_group(
+        name,
+        &doc.groups,
+        &doc.tag_descriptions,
+        &doc.group_tag_names,
+        &doc.group_tag_operation_counts,
+        &doc.group_operation_counts,
+        &doc.tag_group_names,
+        &doc.tag_description_order,
+    );
+    if about == generic_group_about(name) {
+        return None;
+    }
+    let long_about = group_long_about_text_for_group(
+        name,
+        &doc.groups,
+        &doc.tag_descriptions,
+        &doc.group_tag_names,
+        &doc.group_tag_operation_counts,
+        &doc.group_operation_counts,
+        &doc.tag_group_names,
+        &doc.tag_description_order,
+    );
+    Some(GroupHelp { about, long_about })
+}
+
+/// The description of the root tag named after group `name`, when the
+/// group's operations declare that tag. This is the only tag allowed to
+/// describe a nested group: borrowing the dominant tag would hand every
+/// nested group its parent's prose.
+pub(crate) fn own_tag_description<'a>(doc: &'a RestDescription, name: &str) -> Option<&'a str> {
+    let name_key = tag_match_key(name);
+    let declares_own_tag = doc
+        .group_tag_names
+        .get(name)?
+        .iter()
+        .any(|tag| tag_match_key(tag) == name_key);
+    if !declares_own_tag {
+        return None;
+    }
+    doc.tag_description_order
+        .iter()
+        .filter(|tag| tag_match_key(tag) == name_key)
+        .find_map(|tag| doc.tag_descriptions.get(tag))
+        .map(String::as_str)
+        .filter(|description| !description.trim().is_empty())
+}
+
+/// `--help` text for a group described by free-form prose, such as the
+/// `info.description` of the spec mounted at a namespace.
+pub(crate) fn description_group_help(description: Option<&str>) -> Option<GroupHelp> {
+    let description = description.map(str::trim).filter(|d| !d.is_empty())?;
+    let about = crate::text::truncate_description(
+        &crate::text::first_sentence(description),
+        crate::text::CLI_SHORT_DESCRIPTION_LIMIT,
+        true,
+    )
+    .trim()
+    .to_string();
+    if about.is_empty() {
+        return None;
+    }
+    let long_about = crate::text::truncate_description(
+        description,
+        crate::text::CLI_LONG_DESCRIPTION_LIMIT,
+        true,
+    );
+    let long_about = (long_about.trim() != about).then_some(long_about);
+    Some(GroupHelp { about, long_about })
 }
 
 /// Resolve the `about()` line for a group's clap subcommand. The legacy
@@ -612,7 +757,9 @@ pub(crate) fn documentation_default_help_suffix(
 /// so adding `x-fern-groups` is strictly additive.
 fn build_resource_command(
     name: &str,
+    path: &[String],
     resource: &RestResource,
+    scoped_group_help: &HashMap<Vec<String>, GroupHelp>,
     groups: &HashMap<String, SdkGroupInfo>,
     tag_descriptions: &HashMap<String, String>,
     group_tag_names: &HashMap<String, Vec<String>>,
@@ -625,32 +772,39 @@ fn build_resource_command(
     // than read from the doc because this builder is recursive and never
     // holds it.
     doc_has_pagination_defaults: bool,
-    env_prefix: &str,
+    cli_name: &str,
 ) -> Option<Command> {
+    let (about, long_about) = match scoped_group_help.get(path) {
+        Some(help) => (help.about.clone(), help.long_about.clone()),
+        None => (
+            group_about_text_for_group(
+                name,
+                groups,
+                tag_descriptions,
+                group_tag_names,
+                group_tag_operation_counts,
+                group_operation_counts,
+                tag_group_names,
+                tag_description_order,
+            ),
+            group_long_about_text_for_group(
+                name,
+                groups,
+                tag_descriptions,
+                group_tag_names,
+                group_tag_operation_counts,
+                group_operation_counts,
+                tag_group_names,
+                tag_description_order,
+            ),
+        ),
+    };
     let mut cmd = Command::new(name.to_string())
-        .about(group_about_text_for_group(
-            name,
-            groups,
-            tag_descriptions,
-            group_tag_names,
-            group_tag_operation_counts,
-            group_operation_counts,
-            tag_group_names,
-            tag_description_order,
-        ))
+        .about(about)
         .subcommand_required(true)
         .arg_required_else_help(true);
 
-    if let Some(long_about) = group_long_about_text_for_group(
-        name,
-        groups,
-        tag_descriptions,
-        group_tag_names,
-        group_tag_operation_counts,
-        group_operation_counts,
-        tag_group_names,
-        tag_description_order,
-    ) {
+    if let Some(long_about) = long_about {
         cmd = cmd.long_about(long_about);
     }
 
@@ -814,9 +968,7 @@ fn build_resource_command(
             .arg(
                 Arg::new("no-extract")
                     .long("no-extract")
-                    .help(
-                        "Print the full response body without extracting the configured return value",
-                    )
+                    .help(crate::cli_args::NO_EXTRACT_FLAG_HELP)
                     .action(clap::ArgAction::SetTrue)
                     .help_heading(HELP_HEADING_REQUEST),
             )
@@ -825,20 +977,13 @@ fn build_resource_command(
                     .long("retries")
                     .value_name("N")
                     .value_parser(clap::value_parser!(u32))
-                    .help(format!(
-                        "Retry a failed request up to N additional times, overriding \
-                         this operation's default. 0 is the same as --no-retry. \
-                         Falls back to {env_prefix}_RETRIES, then the active profile."
-                    ))
+                    .help(crate::cli_args::retries_flag_help(cli_name))
                     .help_heading(HELP_HEADING_REQUEST),
             )
             .arg(
                 Arg::new("no-retry")
                     .long("no-retry")
-                    .help(
-                        "Disable retries for this operation, \
-                         including network errors. Useful for debugging.",
-                    )
+                    .help(crate::cli_args::NO_RETRY_FLAG_HELP)
                     .action(clap::ArgAction::SetTrue)
                     .help_heading(HELP_HEADING_REQUEST),
             );
@@ -862,18 +1007,29 @@ fn build_resource_command(
             );
         }
 
-        // `--columns` picks the `x-fern-cli-table` columns. An operation
-        // that already has a `--columns` flag (a request parameter) keeps
-        // it, and the picker becomes `--table-columns`.
+        // `--columns` picks the `x-fern-cli-table` columns; every other
+        // operation that returns JSON gets `--properties`. An operation that
+        // already has a flag by that name (a request parameter) keeps it,
+        // and the picker becomes `--table-columns` / `--table-properties`.
         let picker_id_taken = method_cmd
             .get_arguments()
             .any(|a| a.get_id() == TABLE_COLUMNS_ARG_ID);
-        if let Some(table) = method.table.as_ref().filter(|_| !picker_id_taken) {
-            let flag = table_columns_flag(&method_cmd);
+        if let Some(table) =
+            crate::table_columns::effective_spec(method).filter(|_| !picker_id_taken)
+        {
+            let (name, value_name) = if table.fields_mode {
+                (crate::table_columns::PICKER_FLAG, "FIELDS")
+            } else {
+                ("columns", "COLS")
+            };
+            let flag = picker_name(&method_cmd, name);
             method_cmd = method_cmd.arg(
                 Arg::new(TABLE_COLUMNS_ARG_ID)
                     .long(flag)
-                    .value_name("COLS")
+                    .value_name(value_name)
+                    .add(crate::completions::field_list_candidates(
+                        table.completion_names(),
+                    ))
                     .help(table.columns_help())
                     .help_heading(HELP_HEADING_REQUEST),
             );
@@ -888,9 +1044,13 @@ fn build_resource_command(
     let no_nested_tag_descriptions = HashMap::new();
     for sub_name in sub_names {
         let sub_resource = &resource.resources[sub_name];
+        let mut sub_path = path.to_vec();
+        sub_path.push(sub_name.clone());
         if let Some(sub_cmd) = build_resource_command(
             sub_name,
+            &sub_path,
             sub_resource,
+            scoped_group_help,
             groups,
             &no_nested_tag_descriptions,
             &HashMap::new(),
@@ -899,9 +1059,8 @@ fn build_resource_command(
             &HashMap::new(),
             &[],
             doc_has_pagination_defaults,
-            env_prefix,
-        )
-        {
+            cli_name,
+        ) {
             has_children = true;
             cmd = cmd.subcommand(sub_cmd);
         }
@@ -1178,7 +1337,23 @@ fn build_parameter_args(method: &RestMethod) -> (Vec<Arg>, Vec<Arg>) {
             arg = arg.action(clap::ArgAction::Append);
         }
 
-        if is_required_parameter_flag(param, param_name, &method.parameters) {
+        let required = is_required_parameter_flag(param, param_name, &method.parameters);
+        if param.positional {
+            // `bucket fetch <ID>`; the old `--bucket-id` stays as a hidden alias.
+            let positional_id = positional_arg_id(param_name);
+            // Not clap-required: like the flag, the value may arrive via `--params`,
+            // and the required check runs after that merge.
+            let positional = Arg::new(positional_id.clone())
+                .index(1)
+                .value_name(positional_value_name(param_name))
+                .help(help_text.clone());
+            if required {
+                required_args.push(positional);
+            } else {
+                optional_args.push(positional);
+            }
+            optional_args.push(arg.hide(true).conflicts_with(positional_id));
+        } else if required {
             required_args.push(arg);
         } else {
             optional_args.push(arg);
@@ -1212,6 +1387,21 @@ fn build_parameter_args(method: &RestMethod) -> (Vec<Arg>, Vec<Arg>) {
 ///
 /// This function is also called by `collect_params_from_flags` so the
 /// executor uses the same mangled ID that the command builder registered.
+/// `Sid`, `BucketId` → `ID`; anything else names itself (`Identity` → `IDENTITY`).
+fn positional_value_name(wire_name: &str) -> String {
+    let lower = wire_name.to_ascii_lowercase();
+    if lower.ends_with("sid") || lower.ends_with("id") {
+        "ID".to_string()
+    } else {
+        crate::text::to_kebab_flag(wire_name).to_ascii_uppercase()
+    }
+}
+
+/// Clap id of the positional form of a [`MethodParameter::positional`] parameter.
+pub(crate) fn positional_arg_id(wire_name: &str) -> String {
+    format!("{}--positional", param_clap_arg_id(wire_name))
+}
+
 pub(crate) fn param_clap_arg_id(wire_name: &str) -> String {
     // `is_reserved_flag_name` rather than `BUILTIN_FLAG_NAMES` alone, so the
     // two config-dependent reservations (the user-agent suffix flag and
@@ -1322,10 +1512,7 @@ fn enum_possible_values(wire_values: &[String], param: &MethodParameter) -> Vec<
     let mut possible: Vec<PossibleValue> = wire_values
         .iter()
         .map(|wire| {
-            let cfg = param
-                .fern_enum
-                .as_ref()
-                .and_then(|m| m.get(wire));
+            let cfg = param.fern_enum.as_ref().and_then(|m| m.get(wire));
             build_possible_value(wire, cfg)
         })
         .collect();
@@ -1444,9 +1631,7 @@ fn build_multipart_field_arg(field: &MultipartField) -> Arg {
     // Multipart field prose used to reach `--help` untruncated, while every
     // other parameter went through `truncate_description`. A single upload
     // operation could therefore render several hundred characters per flag.
-    let description = crate::text::collapse_whitespace(
-        field.description.as_deref().unwrap_or(""),
-    );
+    let description = crate::text::collapse_whitespace(field.description.as_deref().unwrap_or(""));
     let compose = |text: &str| -> String {
         match (text.is_empty(), help_prefix) {
             (false, "") => text.to_string(),
@@ -1634,7 +1819,9 @@ mod tests {
         };
 
         let cmd = build_cli(&doc);
-        let users_cmd = cmd.find_subcommand("users").expect("users resource missing");
+        let users_cmd = cmd
+            .find_subcommand("users")
+            .expect("users resource missing");
         let get_user_cmd = users_cmd
             .find_subcommand("get-user")
             .expect("get-user method missing");
@@ -1724,14 +1911,38 @@ mod tests {
 
         let leaf = leaf_with_params(params);
 
-        assert_eq!(heading_of(&leaf, "uuid").as_deref(), Some(HELP_HEADING_REQUIRED));
-        assert_eq!(heading_of(&leaf, "status").as_deref(), Some(HELP_HEADING_OPTIONAL));
-        assert_eq!(heading_of(&leaf, "kind").as_deref(), Some(HELP_HEADING_OPTIONAL));
-        assert_eq!(heading_of(&leaf, "params").as_deref(), Some(HELP_HEADING_REQUEST));
-        assert_eq!(heading_of(&leaf, "json").as_deref(), Some(HELP_HEADING_REQUEST));
-        assert_eq!(heading_of(&leaf, "format").as_deref(), Some(HELP_HEADING_GLOBAL));
-        assert_eq!(heading_of(&leaf, "dry-run").as_deref(), Some(HELP_HEADING_GLOBAL));
-        assert_eq!(heading_of(&leaf, "help").as_deref(), Some(HELP_HEADING_GLOBAL));
+        assert_eq!(
+            heading_of(&leaf, "uuid").as_deref(),
+            Some(HELP_HEADING_REQUIRED)
+        );
+        assert_eq!(
+            heading_of(&leaf, "status").as_deref(),
+            Some(HELP_HEADING_OPTIONAL)
+        );
+        assert_eq!(
+            heading_of(&leaf, "kind").as_deref(),
+            Some(HELP_HEADING_OPTIONAL)
+        );
+        assert_eq!(
+            heading_of(&leaf, "params").as_deref(),
+            Some(HELP_HEADING_REQUEST)
+        );
+        assert_eq!(
+            heading_of(&leaf, "json").as_deref(),
+            Some(HELP_HEADING_REQUEST)
+        );
+        assert_eq!(
+            heading_of(&leaf, "format").as_deref(),
+            Some(HELP_HEADING_GLOBAL)
+        );
+        assert_eq!(
+            heading_of(&leaf, "dry-run").as_deref(),
+            Some(HELP_HEADING_GLOBAL)
+        );
+        assert_eq!(
+            heading_of(&leaf, "help").as_deref(),
+            Some(HELP_HEADING_GLOBAL)
+        );
 
         // Required params stay clap-optional: a required body property may
         // also arrive via `--json`/`--params`, which the executor validates.
@@ -1740,7 +1951,10 @@ mod tests {
         // Rendered help leads with the required section and keeps the
         // global flags out of the per-operation groups.
         let help = leaf.clone().render_help().to_string();
-        let pos = |needle: &str| help.find(needle).unwrap_or_else(|| panic!("{needle:?} missing"));
+        let pos = |needle: &str| {
+            help.find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} missing"))
+        };
         assert!(
             help.contains("Usage: test-cli users get [OPTIONS] --uuid <STRING>"),
             "{help}"
@@ -1780,11 +1994,26 @@ mod tests {
 
         let leaf = leaf_with_params(params);
 
-        assert_eq!(heading_of(&leaf, "settings").as_deref(), Some(HELP_HEADING_OPTIONAL));
-        assert_eq!(heading_of(&leaf, "settings.auth_type").as_deref(), Some(HELP_HEADING_REQUIRED));
-        assert_eq!(heading_of(&leaf, "settings.region").as_deref(), Some(HELP_HEADING_OPTIONAL));
-        assert_eq!(heading_of(&leaf, "owner").as_deref(), Some(HELP_HEADING_REQUIRED));
-        assert_eq!(heading_of(&leaf, "owner.nickname").as_deref(), Some(HELP_HEADING_OPTIONAL));
+        assert_eq!(
+            heading_of(&leaf, "settings").as_deref(),
+            Some(HELP_HEADING_OPTIONAL)
+        );
+        assert_eq!(
+            heading_of(&leaf, "settings.auth_type").as_deref(),
+            Some(HELP_HEADING_REQUIRED)
+        );
+        assert_eq!(
+            heading_of(&leaf, "settings.region").as_deref(),
+            Some(HELP_HEADING_OPTIONAL)
+        );
+        assert_eq!(
+            heading_of(&leaf, "owner").as_deref(),
+            Some(HELP_HEADING_REQUIRED)
+        );
+        assert_eq!(
+            heading_of(&leaf, "owner.nickname").as_deref(),
+            Some(HELP_HEADING_OPTIONAL)
+        );
     }
 
     /// A leaf marked required inside an *optional* object is only required
@@ -1823,29 +2052,47 @@ mod tests {
         // than silently demoting a genuinely required deep leaf.
         params.insert("billing".to_string(), body(false, true, "object"));
         params.insert("billing.card".to_string(), body(false, true, "object"));
-        params.insert("billing.card.number".to_string(), body(true, true, "string"));
+        params.insert(
+            "billing.card.number".to_string(),
+            body(true, true, "string"),
+        );
 
         let leaf = leaf_with_params(params);
 
-        assert_eq!(heading_of(&leaf, "settings").as_deref(), Some(HELP_HEADING_OPTIONAL));
+        assert_eq!(
+            heading_of(&leaf, "settings").as_deref(),
+            Some(HELP_HEADING_OPTIONAL)
+        );
         assert_eq!(
             heading_of(&leaf, "settings.region").as_deref(),
             Some(HELP_HEADING_OPTIONAL)
         );
-        assert_eq!(heading_of(&leaf, "owner.address").as_deref(), Some(HELP_HEADING_OPTIONAL));
+        assert_eq!(
+            heading_of(&leaf, "owner.address").as_deref(),
+            Some(HELP_HEADING_OPTIONAL)
+        );
         assert_eq!(
             heading_of(&leaf, "owner.address.city").as_deref(),
             Some(HELP_HEADING_OPTIONAL)
         );
-        assert_eq!(heading_of(&leaf, "plan.tier").as_deref(), Some(HELP_HEADING_REQUIRED));
+        assert_eq!(
+            heading_of(&leaf, "plan.tier").as_deref(),
+            Some(HELP_HEADING_REQUIRED)
+        );
         // ...and its shorthand steps aside for the leaf, as before.
-        assert_eq!(heading_of(&leaf, "plan").as_deref(), Some(HELP_HEADING_OPTIONAL));
+        assert_eq!(
+            heading_of(&leaf, "plan").as_deref(),
+            Some(HELP_HEADING_OPTIONAL)
+        );
 
         // `owner` is spec-required and its only required descendant is itself
         // conditional (inside optional `owner.address`), so nothing supersedes
         // the shorthand and it stays the required form. Demoting it here would
         // leave the operation advertising no required flag at all.
-        assert_eq!(heading_of(&leaf, "owner").as_deref(), Some(HELP_HEADING_REQUIRED));
+        assert_eq!(
+            heading_of(&leaf, "owner").as_deref(),
+            Some(HELP_HEADING_REQUIRED)
+        );
 
         // Nothing conditional leaks into the usage line (the flags still
         // exist — they are listed under `Optional parameters`).
@@ -1860,8 +2107,14 @@ mod tests {
             heading_of(&leaf, "billing.card.number").as_deref(),
             Some(HELP_HEADING_REQUIRED)
         );
-        assert_eq!(heading_of(&leaf, "billing").as_deref(), Some(HELP_HEADING_OPTIONAL));
-        assert_eq!(heading_of(&leaf, "billing.card").as_deref(), Some(HELP_HEADING_OPTIONAL));
+        assert_eq!(
+            heading_of(&leaf, "billing").as_deref(),
+            Some(HELP_HEADING_OPTIONAL)
+        );
+        assert_eq!(
+            heading_of(&leaf, "billing.card").as_deref(),
+            Some(HELP_HEADING_OPTIONAL)
+        );
 
         assert!(usage.contains("--plan.tier <STRING>"), "{usage}");
         assert!(usage.contains("--owner <JSON_OBJECT>"), "{usage}");
@@ -1928,9 +2181,7 @@ mod tests {
         let zones_cmd = cmd
             .find_subcommand("zones")
             .expect("zones resource missing");
-        let get_cmd = zones_cmd
-            .find_subcommand("get")
-            .expect("zones.get missing");
+        let get_cmd = zones_cmd.find_subcommand("get").expect("zones.get missing");
         let arg_ids: Vec<String> = get_cmd
             .get_arguments()
             .map(|a| a.get_id().to_string())
@@ -2235,7 +2486,10 @@ mod tests {
         let mut resources = HashMap::new();
         resources.insert(
             "things".to_string(),
-            RestResource { methods, resources: HashMap::new() },
+            RestResource {
+                methods,
+                resources: HashMap::new(),
+            },
         );
         let doc = RestDescription {
             name: "test-cli".to_string(),
@@ -2247,13 +2501,18 @@ mod tests {
         let arg = cmd
             .find_subcommand("things")
             .and_then(|c| c.find_subcommand("list"))
-            .and_then(|c| c.get_arguments().find(|a| a.get_id() == "threshold").cloned())
+            .and_then(|c| {
+                c.get_arguments()
+                    .find(|a| a.get_id() == "threshold")
+                    .cloned()
+            })
             .expect("threshold arg missing");
         let short = arg.get_help().expect("short help missing").to_string();
         let long = arg.get_long_help().expect("long help missing").to_string();
         assert_eq!(short, "Diarization threshold to apply.");
         assert!(
-            long.len() > short.len() && long.starts_with("Diarization threshold to apply. A higher"),
+            long.len() > short.len()
+                && long.starts_with("Diarization threshold to apply. A higher"),
             "long help should carry the fuller prose; got: {long}",
         );
         assert!(
@@ -2289,7 +2548,10 @@ mod tests {
         let mut resources = HashMap::new();
         resources.insert(
             "things".to_string(),
-            RestResource { methods, resources: HashMap::new() },
+            RestResource {
+                methods,
+                resources: HashMap::new(),
+            },
         );
         let doc = RestDescription {
             name: "test-cli".to_string(),
@@ -2302,7 +2564,10 @@ mod tests {
             .and_then(|c| c.find_subcommand("list"))
             .and_then(|c| c.get_arguments().find(|a| a.get_id() == "id").cloned())
             .expect("id arg missing");
-        assert_eq!(arg.get_help().map(ToString::to_string).as_deref(), Some("Filter by ID."));
+        assert_eq!(
+            arg.get_help().map(ToString::to_string).as_deref(),
+            Some("Filter by ID.")
+        );
         assert!(arg.get_long_help().is_none());
     }
 
@@ -2546,7 +2811,10 @@ mod tests {
             ..Default::default()
         };
         let once = resolve_param_flag_name(&collision_param, "format").unwrap();
-        assert_eq!(once, "format-param", "sanity: first application appends -param");
+        assert_eq!(
+            once, "format-param",
+            "sanity: first application appends -param"
+        );
         let twice = resolve_param_flag_name(&collision_param, &once).unwrap();
         assert_eq!(once, twice, "builtin-collision case must be idempotent");
     }
@@ -2923,10 +3191,7 @@ mod tests {
     #[test]
     fn test_filter_doc_by_audiences_multiple_unions_matches() {
         let mut doc = doc_with_audiences();
-        filter_doc_by_audiences(
-            &mut doc,
-            &["public".to_string(), "internal".to_string()],
-        );
+        filter_doc_by_audiences(&mut doc, &["public".to_string(), "internal".to_string()]);
         assert_eq!(
             method_names(&doc, "audiences"),
             vec!["internal-only", "multi-tagged", "public-only"],
@@ -3055,7 +3320,10 @@ mod tests {
             .find_subcommand("things")
             .expect("things subcommand missing");
         assert_eq!(
-            things.get_about().map(|s| s.to_string()).unwrap_or_default(),
+            things
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             "Operations on 'things'",
         );
         assert!(things.get_long_about().is_none());
@@ -3081,7 +3349,10 @@ mod tests {
             .find_subcommand("things")
             .expect("things subcommand missing");
         assert_eq!(
-            things.get_about().map(|s| s.to_string()).unwrap_or_default(),
+            things
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             "Things Operations",
         );
         // No `description` → no long_about override; clap will fall
@@ -3101,7 +3372,10 @@ mod tests {
             .find_subcommand("things")
             .expect("things subcommand missing");
         assert_eq!(
-            things.get_about().map(|s| s.to_string()).unwrap_or_default(),
+            things
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             "Manage the things available to your account.",
         );
         assert_eq!(
@@ -3126,7 +3400,10 @@ mod tests {
             .find_subcommand("things")
             .expect("things subcommand missing");
         assert_eq!(
-            things.get_about().map(|s| s.to_string()).unwrap_or_default(),
+            things
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             "Manage things across multiple lines.",
         );
         assert_eq!(
@@ -3168,7 +3445,10 @@ mod tests {
             .find_subcommand("things")
             .expect("things subcommand missing");
         assert_eq!(
-            things.get_about().map(|s| s.to_string()).unwrap_or_default(),
+            things
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             "This is the first sentence with enough words to exceed the short CLI limit.",
         );
         assert_eq!(
@@ -3206,7 +3486,9 @@ mod tests {
             .and_then(|things| things.find_subcommand("list"))
             .expect("list subcommand missing");
         assert_eq!(
-            list.get_about().map(ToString::to_string).unwrap_or_default(),
+            list.get_about()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
             "This method's first sentence also has enough words to exceed the short CLI…",
         );
         assert_eq!(
@@ -3236,7 +3518,9 @@ mod tests {
             .and_then(|things| things.find_subcommand("list"))
             .expect("list subcommand missing");
         assert_eq!(
-            list.get_about().map(ToString::to_string).unwrap_or_default(),
+            list.get_about()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
             "Lists the things.",
         );
         assert!(list.get_long_about().is_none());
@@ -3270,7 +3554,9 @@ mod tests {
             .and_then(|things| things.find_subcommand("list"))
             .expect("list subcommand missing");
         assert_eq!(
-            list.get_about().map(ToString::to_string).unwrap_or_default(),
+            list.get_about()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
             "List things",
         );
         assert_eq!(
@@ -3383,10 +3669,8 @@ mod tests {
         let mut doc = make_doc_with_things_resource();
         doc.tag_descriptions
             .insert("access-all".to_string(), "Access everything.".to_string());
-        doc.group_tag_names.insert(
-            "things".to_string(),
-            vec!["access:all".to_string()],
-        );
+        doc.group_tag_names
+            .insert("things".to_string(), vec!["access:all".to_string()]);
         doc.group_tag_operation_counts.insert(
             "things".to_string(),
             HashMap::from([("accessall".to_string(), 1)]),
@@ -3409,36 +3693,24 @@ mod tests {
     #[test]
     fn test_exclusive_tag_with_majority_coverage_is_selected() {
         let mut doc = make_doc_with_things_resource();
-        doc.tag_descriptions.insert(
-            "minority".to_string(),
-            "Minority description.".to_string(),
-        );
-        doc.tag_descriptions.insert(
-            "majority".to_string(),
-            "Majority description.".to_string(),
-        );
+        doc.tag_descriptions
+            .insert("minority".to_string(), "Minority description.".to_string());
+        doc.tag_descriptions
+            .insert("majority".to_string(), "Majority description.".to_string());
         doc.group_tag_names.insert(
             "things".to_string(),
             vec!["minority".to_string(), "majority".to_string()],
         );
         doc.group_tag_operation_counts.insert(
             "things".to_string(),
-            HashMap::from([
-                ("minority".to_string(), 1),
-                ("majority".to_string(), 3),
-            ]),
+            HashMap::from([("minority".to_string(), 1), ("majority".to_string(), 3)]),
         );
         doc.group_operation_counts.insert("things".to_string(), 4);
-        doc.tag_group_names.insert(
-            "minority".to_string(),
-            vec!["things".to_string()],
-        );
-        doc.tag_group_names.insert(
-            "majority".to_string(),
-            vec!["things".to_string()],
-        );
-        doc.tag_description_order =
-            vec!["minority".to_string(), "majority".to_string()];
+        doc.tag_group_names
+            .insert("minority".to_string(), vec!["things".to_string()]);
+        doc.tag_group_names
+            .insert("majority".to_string(), vec!["things".to_string()]);
+        doc.tag_description_order = vec!["minority".to_string(), "majority".to_string()];
 
         let cmd = build_cli(&doc);
         assert_eq!(
@@ -3486,10 +3758,8 @@ mod tests {
             "text-to-speech".to_string(),
             "Convert text to speech.".to_string(),
         );
-        doc.tag_descriptions.insert(
-            "voices".to_string(),
-            "Manage voices.".to_string(),
-        );
+        doc.tag_descriptions
+            .insert("voices".to_string(), "Manage voices.".to_string());
 
         let cmd = build_cli(&doc);
         let top = cmd
@@ -3503,7 +3773,10 @@ mod tests {
             .find_subcommand("voices")
             .expect("nested subcommand missing");
         assert_eq!(
-            nested.get_about().map(|s| s.to_string()).unwrap_or_default(),
+            nested
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             "Operations on 'voices'",
         );
     }
@@ -3527,7 +3800,10 @@ mod tests {
             .find_subcommand("things")
             .expect("things subcommand missing");
         assert_eq!(
-            things.get_about().map(|s| s.to_string()).unwrap_or_default(),
+            things
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             "Things summary",
         );
         assert_eq!(
@@ -3560,7 +3836,10 @@ mod tests {
                 .find_subcommand("things")
                 .expect("things subcommand missing");
             assert_eq!(
-                things.get_about().map(|s| s.to_string()).unwrap_or_default(),
+                things
+                    .get_about()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default(),
                 "Manage the things available to your account.",
                 "summary {summary:?} should fall through to the tag description",
             );
@@ -3582,7 +3861,10 @@ mod tests {
             .find_subcommand("things")
             .expect("things subcommand missing");
         assert_eq!(
-            things.get_about().map(|s| s.to_string()).unwrap_or_default(),
+            things
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             "Things",
         );
     }
@@ -3608,7 +3890,10 @@ mod tests {
                 .find_subcommand("things")
                 .expect("things subcommand missing");
             assert_eq!(
-                things.get_about().map(|s| s.to_string()).unwrap_or_default(),
+                things
+                    .get_about()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default(),
                 summary,
                 "summary {summary:?} should remain authoritative",
             );
@@ -3626,7 +3911,10 @@ mod tests {
             .find_subcommand("things")
             .expect("things subcommand missing");
         assert_eq!(
-            things.get_about().map(|s| s.to_string()).unwrap_or_default(),
+            things
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             crate::text::truncate_description(
                 &crate::text::first_sentence(description),
                 crate::text::CLI_SHORT_DESCRIPTION_LIMIT,
@@ -3665,7 +3953,10 @@ mod tests {
             .find_subcommand("things")
             .expect("things subcommand missing");
         assert_eq!(
-            things.get_about().map(|s| s.to_string()).unwrap_or_default(),
+            things
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             "Long-form prose about things.",
         );
         assert!(things.get_long_about().is_none());
@@ -3689,7 +3980,10 @@ mod tests {
             .find_subcommand("things")
             .expect("things subcommand missing");
         assert_eq!(
-            things.get_about().map(|s| s.to_string()).unwrap_or_default(),
+            things
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             "Manage the things in your account.",
         );
         assert_eq!(
@@ -3743,7 +4037,10 @@ mod tests {
             .find_subcommand("things")
             .expect("things subcommand missing");
         assert_eq!(
-            things.get_about().map(|s| s.to_string()).unwrap_or_default(),
+            things
+                .get_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             "Things Operations",
         );
         assert_eq!(
@@ -3814,7 +4111,9 @@ paths:
             "Foo Operations",
         );
         assert_eq!(
-            foo.get_long_about().map(|s| s.to_string()).unwrap_or_default(),
+            foo.get_long_about()
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             "Operations on foo resources.",
         );
         // Group children are still present — `x-fern-groups` does not
@@ -3939,7 +4238,10 @@ paths:
         let arg = build_multipart_field_arg(&field);
         let short = arg.get_help().expect("short help missing").to_string();
         let long = arg.get_long_help().expect("long help missing").to_string();
-        assert_eq!(short, "A list of keyterms to bias the transcription towards.");
+        assert_eq!(
+            short,
+            "A list of keyterms to bias the transcription towards."
+        );
         assert!(
             !long.contains("  "),
             "spec indentation should be collapsed; got: {long}",
@@ -4015,9 +4317,18 @@ paths:
         };
 
         let labels = long_help_for("labels");
-        assert!(labels.contains("Filter by label."), "keeps the description: {labels}");
-        assert!(labels.contains("Repeatable"), "must disclose repeatability: {labels}");
-        assert!(labels.contains("JSON array"), "must disclose the array form: {labels}");
+        assert!(
+            labels.contains("Filter by label."),
+            "keeps the description: {labels}"
+        );
+        assert!(
+            labels.contains("Repeatable"),
+            "must disclose repeatability: {labels}"
+        );
+        assert!(
+            labels.contains("JSON array"),
+            "must disclose the array form: {labels}"
+        );
 
         // A non-repeated flag gains nothing.
         let limit = long_help_for("limit");

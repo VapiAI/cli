@@ -198,7 +198,13 @@ pub(crate) fn scheme_credential_fields(
 ) -> Option<Vec<&'static str>> {
     let (_, binding) = auth_bindings.iter().find(|(name, _)| name == scheme_name)?;
     match binding {
-        SchemeBinding::Basic { .. } => Some(vec!["username", "password"]),
+        SchemeBinding::Basic { username, password } => Some(
+            [("username", username), ("password", password)]
+                .into_iter()
+                .filter(|(_, source)| !source.is_omitted())
+                .map(|(field, _)| field)
+                .collect(),
+        ),
         SchemeBinding::Custom(provider) => provider.credential_fields(),
         SchemeBinding::Token(_) | SchemeBinding::PrefixedToken { .. } => None,
     }
@@ -238,14 +244,18 @@ pub(crate) fn read_fields_from_stdin(
         .collect();
     let _ = writeln!(
         err,
-        "This scheme needs {} values: {}.",
+        "This scheme needs {} value{}: {}.",
         fields.len(),
+        if fields.len() == 1 { "" } else { "s" },
         labels.join(", "),
     );
     let mut out = Vec::with_capacity(fields.len());
     let typed = std::io::stdin().is_terminal();
+    // A lone field is the whole credential (e.g. an API key sent as the
+    // basic username), so it is secret whatever it is called.
+    let lone = fields.len() == 1;
     for (field, label) in fields.iter().zip(&labels) {
-        let echo = (typed && crate::profiles::commands::is_secret_field(field))
+        let echo = (typed && (lone || crate::profiles::commands::is_secret_field(field)))
             .then(crate::profiles::commands::EchoOff::new);
         let hidden = echo.as_ref().is_some_and(|echo| echo.active());
         let _ = if typed {
@@ -729,10 +739,14 @@ pub(crate) fn expand_slots(
         SchemeBinding::Token(s) | SchemeBinding::PrefixedToken { source: s, .. } => {
             CredentialSlots::required([flatten_chain(s.clone())])
         }
-        SchemeBinding::Basic { username, password } => CredentialSlots::required([
-            flatten_chain(username.clone()),
-            flatten_chain(password.clone()),
-        ]),
+        // An omitted half is no slot: `scheme_credential_fields` drops it
+        // too, so slot index keeps naming the field.
+        SchemeBinding::Basic { username, password } => CredentialSlots::required(
+            [username, password]
+                .into_iter()
+                .filter(|source| !source.is_omitted())
+                .map(|source| flatten_chain(source.clone())),
+        ),
         SchemeBinding::Custom(provider) => {
             let declared = provider.credential_slots();
             let mut slots = CredentialSlots {
@@ -1035,7 +1049,9 @@ pub fn shadowing_env_vars(
                 _ => None,
             })
             .collect();
-        return declared;
+        if !declared.is_empty() {
+            return declared;
+        }
     }
     let upper_cli = cli_name.to_uppercase().replace('-', "_");
     let upper_scheme = scheme_name.to_uppercase().replace('-', "_");
@@ -1142,6 +1158,9 @@ pub fn inject_keyring_sources(
             SchemeBinding::Basic { username, password } => {
                 let account = crate::profiles::keyring_account(scheme_name.as_str());
                 for (src, field) in [(username, "username"), (password, "password")] {
+                    if src.is_omitted() {
+                        continue;
+                    }
                     let existing = std::mem::replace(src, AuthCredentialSource::Missing);
                     *src = splice_keyring(
                         existing,
@@ -2000,5 +2019,49 @@ mod tests {
         // Calling again should be a no-op (OnceLock prevents double-set)
         inject_oauth2_caches("other-cli", &mut bindings);
         assert!(provider.has_cache());
+    }
+}
+
+#[cfg(test)]
+mod omitted_basic_half_tests {
+    use super::*;
+    use serial_test::serial;
+
+    fn username_only_binding() -> Vec<(String, SchemeBinding)> {
+        vec![(
+            "ApiKeyAuth".to_string(),
+            SchemeBinding::Basic {
+                username: AuthCredentialSource::from_env("CLOSE_API_KEY"),
+                password: AuthCredentialSource::omitted(),
+            },
+        )]
+    }
+
+    #[test]
+    fn omitted_password_is_not_a_credential_field_or_slot() {
+        let bindings = username_only_binding();
+        assert_eq!(
+            scheme_credential_fields("ApiKeyAuth", &bindings),
+            Some(vec!["username"])
+        );
+        let slots = expand_slots("ApiKeyAuth", &bindings[0].1, &[], "close");
+        assert_eq!(slots.required.len(), 1);
+        assert!(slots.required[0].iter().any(
+            |source| matches!(source, AuthCredentialSource::Env(name) if name == "CLOSE_API_KEY")
+        ));
+    }
+
+    // `#[serial]`: the keyring account comes from the process-global active
+    // profile, which `#[serial]` tests elsewhere install.
+    #[test]
+    #[serial]
+    fn keyring_rung_is_spliced_into_the_username_only() {
+        let mut bindings = username_only_binding();
+        inject_keyring_sources("close", &mut bindings);
+        let SchemeBinding::Basic { username, password } = &bindings[0].1 else {
+            panic!("expected a basic binding");
+        };
+        assert!(password.is_omitted());
+        assert!(format!("{username:?}").contains("KeyringField(close:ApiKeyAuth.username)"));
     }
 }
