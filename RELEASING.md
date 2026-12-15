@@ -7,7 +7,7 @@ There is no repository-owned npm/release workflow fallback.
 
 ## OAuth beta setup and release gate
 
-The shared `cli-sdk` group uses CLI generator 0.59.1 to generate
+The shared `cli-sdk` group uses CLI generator 0.69.0 to generate
 public-client authorization-code login with PKCE and automatic refresh.
 `auth-schemes`, `api.auth`, and the matching OAuth OpenAPI security scheme are
 configured together; no handwritten Rust auth or embedded client secret is used.
@@ -52,7 +52,7 @@ API-key login is not a release substitute. Track evidence on
 ## Fern-managed distribution
 
 The publishing preview succeeded after Fern organization access and the Fern
-GitHub App installation for `VapiAI/cli` were approved. The generated distribution is based on the shared publishing preview (Fern CLI 5.169.0 / generator 0.59.1):
+GitHub App installation for `VapiAI/cli` were approved. The current preview uses Fern CLI 5.235.0 and generator 0.69.0.
 
 | File | Behavior |
 | --- | --- |

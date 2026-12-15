@@ -63,7 +63,7 @@ Node.js 22+, authenticate to the Vapi Fern organization, and run there:
 fern generate --api cli --group cli-sdk --version 1.0.0-beta.1 --preview
 ```
 
-The generator remains pinned to `fern-cli-generator` 0.59.1, with profiles and
+The generator remains pinned to `fern-cli-generator` 0.69.0, with profiles and
 wire tests enabled and custom Rust commands disabled. Check generated
 `cli/vapi/main.rs` for `PkceLoginFlow` when changing authentication. The staging
 public client, issuer, resource parameters and default API server must be
@@ -75,7 +75,8 @@ promoted together after live acceptance; see [RELEASING.md](RELEASING.md).
 performance checks, toolchain and patch references from generation. Generated
 runtime, wire tests and publishing workflows remain managed by Fern.
 
-Fern Replay's native `.fern/replay.lock` records the schema, attribution-binding, OAuth resilience and help changes
+[Vapi customizations](patches/README.md) lists the changes and their checks.
+Fern Replay records schema rendering, command attribution, OAuth and publishing changes in `.fern/replay.lock`
 on top of a pure `[fern-generated]` baseline. Central pull-request generation
 reapplies the committed runtime and publishing customizations without a separate
 CLI regeneration script. Commit future runtime customizations here;
@@ -84,7 +85,7 @@ Replay for this generator while the schema fix is needed.
 
 `src/http.rs` is also protected by `.fernignore` to retain Vapi request attribution.
 Replay rejects that file when its snapshot contains Fern's embedded public test
-certificate. Keep generator 0.59.1 pinned; when upgrading, compare this HTTP file
+certificate. Keep generator 0.69.0 pinned; when upgrading, compare this HTTP file
 with fresh output and carry forward the attribution changes. The request-header
 smoke tests verify the behavior. Other runtime files remain generated with Replay applied.
 

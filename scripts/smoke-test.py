@@ -108,8 +108,14 @@ class CLITest(unittest.TestCase):
                 text = self.cli(*scope, '--help').stdout
                 self.assertNotIn('<NAME>_', text)
                 self.assertNotIn('x-fern-', text)
-                self.assertIn('VAPI_OUTPUT', text)
-                self.assertIn('VAPI_USER_AGENT_SUFFIX', text)
+                # Fern puts global environment settings in root help.
+                if scope:
+                    self.assertIn('vapi --help', text)
+                else:
+                    self.assertIn('VAPI_OUTPUT', text)
+                    self.assertIn('VAPI_USER_AGENT_SUFFIX', text)
+                if scope == ('calls', 'list'):
+                    self.assertIn('VAPI_RETRIES', text)
                 self.assertNotIn('<NAME>_', self.cli(*scope, '--help', '--format', 'json').stdout)
 
     def test_oauth_login_uses_pkce_without_a_client_secret(self):

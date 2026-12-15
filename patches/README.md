@@ -1,20 +1,48 @@
-# Fern output patches
+# Vapi customizations to Fern CLI 0.69.0
 
-These files retain reviewable copies of the CLI runtime fixes. Fern Replay's
-native `.fern/replay.lock` tracks the schema, command-binding, OAuth resilience, help and publishing customizations above a pure `[fern-generated]` baseline.
-`src/http.rs` is protected by `.fernignore` to retain request attribution because
-Replay rejects the generated file's embedded public test certificate. Review
-that HTTP runtime against fresh output when upgrading the pinned generator.
-Generation is configured in `VapiAI/docs`, alongside the server SDKs; no local
-patch-application or API-vendoring script is required.
+Start with the [generation instructions](../DEVELOPMENT.md#generate). The
+`cli-sdk` group in VapiAI/docs configures PKCE, profiles, command names,
+wire tests and distribution. It supplies six columns for the board layout
+example because the API requires exactly six. Keep examples in the source
+so regeneration also fixes the negative wire tests.
 
-Review conflicts when upgrading Fern. Remove a customization from Replay once
-the upstream generator supplies equivalent behavior. CI checks correctness and
-performance rather than requiring a particular implementation.
+Fern reapplies the following changes from `.fern/replay.lock` on top of the
+generated code. The two patch files here are reference copies. Applying
+them again would duplicate the changes.
 
-## Schema reference expansion (CLI generator 0.59.1)
+| Area | Vapi behavior | Verification |
+| --- | --- | --- |
+| Schema discovery | Reuse definitions when expanding nested API types in schema and JSON help. | Run `scripts/check-performance.py` against a release build. |
+| Attribution | Pass the parsed command to the HTTP client. The HTTP implementation itself is preserved by `.fernignore`. | Run `scripts/smoke-test.py` against the debug build. |
+| OAuth | Accept a temporary `VAPI_TOKEN`, coordinate refreshes per profile and remove Fern branding from browser callbacks. | Run `cargo test --locked --lib auth::` and the smoke tests. |
+| Publishing | Block public tags that still target staging and bundle both licenses and NOTICE in the six npm packages. | Run `python3 scripts/test-release.py` and `python3 scripts/test-packaging.py`. |
 
-`fern-cli-0.59.1-schema-refs.patch` fixes unbounded memory growth in scoped
+## Authentication
+
+`VAPI_TOKEN` supplies an OAuth access token for headless commands without
+saving it. The CLI ignores the old `VAPI_API_KEY` variable. During refresh,
+the CLI locks the profile and rereads its credential so concurrent commands
+can use a newly rotated token. Transient errors preserve the stored credential.
+An invalid grant clears only the unchanged credential. A failed write after
+rotation tells the user to unlock the store and sign in again.
+
+## What to check on upgrades
+
+Compare fresh output with the repository, including `src/http.rs`. Replay
+rejects that file's embedded test certificate, so merge upstream changes to
+it explicitly. Verify the retained changes after a second generation and
+remove a patch when Fern provides equivalent behavior.
+
+As of 0.69.0 Fern's own root help lists `VAPI_OUTPUT` and
+`VAPI_USER_AGENT_SUFFIX`. Scoped help points to `vapi --help` and command
+help names `VAPI_RETRIES`. We keep the generated help text. The bounded
+schema renderer in `src/openapi/help.rs` still handles JSON discovery.
+Machine-readable errors on stdout also come from Fern. Check the exit status
+before consuming a command's output.
+
+## Schema reference expansion (CLI generator 0.69.0)
+
+`fern-cli-0.69.0-schema-refs.patch` fixes unbounded memory growth in scoped
 schema discovery, including `vapi assistants list --schema` and
 `vapi assistants create --schema`. The original renderer recursively inlines
 every named reference. Its cycle guard prevents infinite recursion along one
@@ -29,7 +57,7 @@ Consumers must resolve references against the complete returned document.
 Root and group command catalogs retain their existing format.
 
 The patch includes regressions for a shared acyclic graph, mutually recursive
-request and response types, self-references, and escaping reference names. Run:
+request and response types, self-references, and escaping reference names. Run these checks.
 
 ```bash
 cargo test --locked --lib openapi::help::tests
@@ -46,9 +74,9 @@ time, OS-reported peak resident memory, and output size. Build with
 and macOS locally. These checks continue to apply after the patch is replaced
 by an upstream fix.
 
-## Vapi client attribution (CLI generator 0.59.1)
+## Vapi client attribution (CLI generator 0.69.0)
 
-`fern-cli-0.59.1-vapi-client.patch` adds Vapi's first-party attribution to the
+`fern-cli-0.69.0-vapi-client.patch` adds Vapi's first-party attribution to the
 HTTP client for the `vapi` binary:
 
 ```text

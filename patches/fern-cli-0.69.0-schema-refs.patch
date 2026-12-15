@@ -47,10 +47,12 @@
                  if let Value::Object(map) = &mut rendered {
                      map.insert("location".into(), json!("body"));
                  }
-@@ -510,6 +508,22 @@
+@@ -508,8 +506,24 @@
+             let mut sorted: Vec<String> = merged.into_iter().collect();
+             sorted.sort();
              *req_array = sorted.into_iter().map(Value::String).collect();
-         }
-     }
++        }
++    }
 +    // Each referenced definition is rendered at most once. References inside
 +    // definitions enqueue more work; self/mutual references simply point back
 +    // into this same table. Sorted traversal keeps the output deterministic.
@@ -58,19 +60,19 @@
 +    while let Some(name) = referenced_schemas.pop_first() {
 +        if definitions.contains_key(&name) {
 +            continue;
-+        }
+         }
 +        if let Some(schema) = schemas.get(&name) {
 +            let rendered = render_json_schema(schemas, schema, &mut referenced_schemas);
 +            definitions.insert(name, rendered);
 +        }
-+    }
+     }
 +    if !definitions.is_empty() {
 +        output["$defs"] = Value::Object(definitions);
 +    }
      output
  }
  
-@@ -603,33 +617,34 @@
+@@ -603,33 +617,35 @@
      }
  }
  
@@ -91,15 +93,14 @@
  ) -> Option<Value> {
 -    if visited.contains(ref_name) {
 -        return Some(json!({ "$ref": ref_name }));
--    }
++    if !schemas.contains_key(ref_name) {
++        return None;
+     }
 -    let schema = schemas.get(ref_name)?;
 -    visited.insert(ref_name.to_string());
 -    let rendered = render_json_schema(schemas, schema, visited);
 -    visited.remove(ref_name);
 -    Some(rendered)
-+    if !schemas.contains_key(ref_name) {
-+        return None;
-+    }
 +    referenced_schemas.insert(ref_name.to_string());
 +    // Escape the JSON Pointer token before URI-fragment encoding it.
 +    let token = ref_name.replace('~', "~0").replace('/', "~1");
@@ -109,6 +110,7 @@
 +    Some(json!({ "$ref": format!("#/$defs/{token}") }))
  }
  
++// Reuse one definition per named type across sibling branches, even in acyclic schemas.
  fn render_json_schema(
      schemas: &HashMap<String, JsonSchema>,
      schema: &JsonSchema,
@@ -121,7 +123,7 @@
              return rendered;
          }
      }
-@@ -646,7 +661,7 @@
+@@ -646,7 +662,7 @@
      if !schema.properties.is_empty() {
          let mut props: BTreeMap<String, Value> = BTreeMap::new();
          for (name, prop) in &schema.properties {
@@ -130,7 +132,7 @@
          }
          out.insert("properties".into(), json!(props));
      }
-@@ -656,28 +671,28 @@
+@@ -656,28 +672,28 @@
          out.insert("required".into(), json!(req));
      }
      if let Some(items) = &schema.items {
@@ -164,7 +166,7 @@
      }
      Value::Object(out)
  }
-@@ -685,10 +700,10 @@
+@@ -685,10 +701,10 @@
  fn render_property(
      schemas: &HashMap<String, JsonSchema>,
      prop: &JsonSchemaProperty,
@@ -177,7 +179,7 @@
              return rendered;
          }
      }
-@@ -714,7 +729,7 @@
+@@ -714,7 +730,7 @@
          out.insert("enum".into(), json!(enums));
      }
      if let Some(items) = &prop.items {
@@ -186,7 +188,7 @@
      }
      // Nested object properties carry their own `required` list (lowered
      // by the parser into JsonSchemaProperty.required). Emit it so an
-@@ -729,7 +744,7 @@
+@@ -729,7 +745,7 @@
      if !prop.properties.is_empty() {
          let mut props: BTreeMap<String, Value> = BTreeMap::new();
          for (name, inner) in &prop.properties {
@@ -195,7 +197,7 @@
          }
          out.insert("properties".into(), json!(props));
      }
-@@ -768,23 +783,23 @@
+@@ -768,23 +784,23 @@
      if !prop.one_of.is_empty() {
          out.insert(
              "oneOf".into(),
@@ -223,7 +225,7 @@
      }
      Value::Object(out)
  }
-@@ -1136,10 +1151,8 @@
+@@ -1136,10 +1152,8 @@
  
      #[test]
      fn test_output_cycle_detection_emits_ref_pointer_on_self_reference() {
@@ -236,7 +238,7 @@
          use crate::openapi::discovery::{JsonSchema, JsonSchemaProperty, SchemaRef};
          let mut user_props = HashMap::new();
          user_props.insert(
-@@ -1181,9 +1194,108 @@
+@@ -1181,12 +1195,111 @@
          // The recursive `manager` slot must break with a $ref pointer,
          // not infinite-loop.
          assert_eq!(
@@ -305,9 +307,9 @@
 +        assert_eq!(value["input"]["properties"]["child"]["location"], "body");
 +        assert_eq!(value["input"]["required"], json!(["child"]));
 +        assert_local_refs_resolve(&value, &value);
-+    }
-+
-+    #[test]
+     }
+ 
+     #[test]
 +    fn test_schema_reference_names_are_pointer_and_fragment_escaped() {
 +        use crate::openapi::discovery::SchemaRef;
 +        let name = "a/b~c %日本#";
@@ -343,6 +345,9 @@
 +            }
 +            _ => {}
 +        }
-     }
- 
-     #[test]
++    }
++
++    #[test]
+     fn test_output_unresolved_ref_omits_field() {
+         // When the response ref points to a name not in doc.schemas, the
+         // renderer omits `output` rather than emitting a useless $ref the
