@@ -6,16 +6,16 @@ Full command reference for `vapi`.
 
 - [`vapi analytics`](#vapi-analytics)
 - [`vapi assistants`](#vapi-assistants)
-- [`vapi board`](#vapi-board)
+- [`vapi boards`](#vapi-boards)
 - [`vapi calls`](#vapi-calls)
 - [`vapi campaigns`](#vapi-campaigns)
 - [`vapi chats`](#vapi-chats)
-- [`vapi eval`](#vapi-eval)
+- [`vapi evals`](#vapi-evals)
 - [`vapi files`](#vapi-files)
-- [`vapi insight`](#vapi-insight)
-- [`vapi observability-scorecard`](#vapi-observability-scorecard)
+- [`vapi insights`](#vapi-insights)
 - [`vapi phone-numbers`](#vapi-phone-numbers)
 - [`vapi provider-resources`](#vapi-provider-resources)
+- [`vapi scorecards`](#vapi-scorecards)
 - [`vapi sessions`](#vapi-sessions)
 - [`vapi simulation-personalities`](#vapi-simulation-personalities)
 - [`vapi simulation-runs`](#vapi-simulation-runs)
@@ -1237,9 +1237,9 @@ If unspecified, it will hang up. |
 
 ---
 
-### `vapi board`
+### `vapi boards`
 
-#### `vapi board create`
+#### `vapi boards create`
 
 Create Board
 
@@ -1289,7 +1289,7 @@ If not provided, defaults to group by day. |
 
 If not provided, defaults to UTC. |
 
-#### `vapi board delete`
+#### `vapi boards delete`
 
 Delete Board
 
@@ -1299,13 +1299,7 @@ Delete Board
 |------|------|----------|-------------|
 | `--id` | `string (uuid)` | Yes | The unique identifier for the resource. |
 
-#### `vapi board ensure-metrics-overview`
-
-Get Default Metrics Overview Board
-
-`GET /reporting/board/default/metrics-overview`
-
-#### `vapi board get`
+#### `vapi boards get`
 
 Get Board
 
@@ -1315,7 +1309,13 @@ Get Board
 |------|------|----------|-------------|
 | `--id` | `string (uuid)` | Yes | The unique identifier for the resource. |
 
-#### `vapi board list`
+#### `vapi boards get-metrics-overview`
+
+Get Default Metrics Overview Board
+
+`GET /reporting/board/default/metrics-overview`
+
+#### `vapi boards list`
 
 Get Boards
 
@@ -1336,7 +1336,7 @@ Get Boards
 | `--updated-at-ge` | `string (date-time)` | No | This will return items where the updatedAt is greater than or equal to the specified value. |
 | `--updated-at-le` | `string (date-time)` | No | This will return items where the updatedAt is less than or equal to the specified value. |
 
-#### `vapi board update`
+#### `vapi boards update`
 
 Update Board
 
@@ -3331,21 +3331,21 @@ Download Call Assistant Recording
 |------|------|----------|-------------|
 | `--id` | `string (uuid)` | Yes | Call ID |
 
-#### `vapi calls download-call-logs`
-
-Download Call Logs
-
-`GET /call/{id}/call-logs`
-
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `--id` | `string (uuid)` | Yes | Call ID |
-
 #### `vapi calls download-customer-recording`
 
 Download Call Customer Recording
 
 `GET /call/{id}/customer-recording`
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `--id` | `string (uuid)` | Yes | Call ID |
+
+#### `vapi calls download-logs`
+
+Download Call Logs
+
+`GET /call/{id}/call-logs`
 
 | Flag | Type | Required | Description |
 |------|------|----------|-------------|
@@ -7091,9 +7091,9 @@ List Chats
 
 ---
 
-### `vapi eval`
+### `vapi evals`
 
-#### `vapi eval create`
+#### `vapi evals create`
 
 Creates a reusable eval that defines a mock conversation and checkpoints for evaluating assistant responses and tool calls.
 
@@ -7114,92 +7114,7 @@ It helps identify what the eval is checking for. |
 | `--type` | `chat.mockConversation` | Yes | This is the type of the eval.
 Currently it is fixed to `chat.mockConversation`. |
 
-#### `vapi eval delete`
-
-Delete Eval
-
-`DELETE /eval/{id}`
-
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `--id` | `string (uuid)` | Yes | The unique identifier of the eval definition. |
-
-#### `vapi eval delete-run`
-
-Delete Eval Run
-
-`DELETE /eval/run/{id}`
-
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `--id` | `string (uuid)` | Yes | The unique identifier of the eval run. |
-
-#### `vapi eval get`
-
-Returns the eval definition identified by its ID.
-
-`GET /eval/{id}`
-
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `--id` | `string (uuid)` | Yes | The unique identifier of the eval definition. |
-
-#### `vapi eval get-run`
-
-Get Eval Run
-
-`GET /eval/run/{id}`
-
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `--id` | `string (uuid)` | Yes | The unique identifier of the eval run. |
-
-#### `vapi eval list`
-
-Returns eval definitions for the authenticated organization. Filter results by ID or creation and update timestamps.
-
-`GET /eval`
-
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `--id` | `string` | No | Filters eval definitions by ID. |
-| `--page` | `number` | No | This is the page number to return. Defaults to 1. |
-| `--sort-order` | `ASC | DESC` | No | This is the sort order for pagination. Defaults to 'DESC'. |
-| `--sort-by` | `createdAt | duration | cost` | No | This is the column to sort by. Defaults to 'createdAt'. |
-| `--limit` | `number` | No | This is the maximum number of items to return. Defaults to 100. |
-| `--created-at-gt` | `string (date-time)` | No | This will return items where the createdAt is greater than the specified value. |
-| `--created-at-lt` | `string (date-time)` | No | This will return items where the createdAt is less than the specified value. |
-| `--created-at-ge` | `string (date-time)` | No | This will return items where the createdAt is greater than or equal to the specified value. |
-| `--created-at-le` | `string (date-time)` | No | This will return items where the createdAt is less than or equal to the specified value. |
-| `--updated-at-gt` | `string (date-time)` | No | This will return items where the updatedAt is greater than the specified value. |
-| `--updated-at-lt` | `string (date-time)` | No | This will return items where the updatedAt is less than the specified value. |
-| `--updated-at-ge` | `string (date-time)` | No | This will return items where the updatedAt is greater than or equal to the specified value. |
-| `--updated-at-le` | `string (date-time)` | No | This will return items where the updatedAt is less than or equal to the specified value. |
-
-#### `vapi eval list-runs`
-
-Returns eval runs for the authenticated organization. Filter results by ID or creation and update timestamps.
-
-`GET /eval/run`
-
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `--sort-by` | `createdAt` | No |  |
-| `--search` | `string` | No | Literal, case-insensitive search across eval and assistant names. |
-| `--id` | `string` | No | Filters eval runs by ID. |
-| `--limit` | `number` | No | This is the maximum number of items to return. Defaults to 100. |
-| `--created-at-gt` | `string (date-time)` | No | This will return items where the createdAt is greater than the specified value. |
-| `--created-at-lt` | `string (date-time)` | No | This will return items where the createdAt is less than the specified value. |
-| `--created-at-ge` | `string (date-time)` | No | This will return items where the createdAt is greater than or equal to the specified value. |
-| `--created-at-le` | `string (date-time)` | No | This will return items where the createdAt is less than or equal to the specified value. |
-| `--updated-at-gt` | `string (date-time)` | No | This will return items where the updatedAt is greater than the specified value. |
-| `--updated-at-lt` | `string (date-time)` | No | This will return items where the updatedAt is less than the specified value. |
-| `--updated-at-ge` | `string (date-time)` | No | This will return items where the updatedAt is greater than or equal to the specified value. |
-| `--updated-at-le` | `string (date-time)` | No | This will return items where the updatedAt is less than or equal to the specified value. |
-| `--page` | `number` | No | This is the page number to return. Defaults to 1. |
-| `--sort-order` | `ASC | DESC` | No | This is the sort order for pagination. Defaults to 'DESC'. |
-
-#### `vapi eval run`
+#### `vapi evals create-run`
 
 Runs a saved or transient eval against an assistant or squad and creates an eval-run record containing the results.
 
@@ -7225,7 +7140,92 @@ Currently it is fixed to `chat.mockConversation`. |
 | `--type` | `eval` | Yes | This is the type of the run.
 Currently it is fixed to `eval`. |
 
-#### `vapi eval update`
+#### `vapi evals delete`
+
+Delete Eval
+
+`DELETE /eval/{id}`
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `--id` | `string (uuid)` | Yes | The unique identifier of the eval definition. |
+
+#### `vapi evals delete-run`
+
+Delete Eval Run
+
+`DELETE /eval/run/{id}`
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `--id` | `string (uuid)` | Yes | The unique identifier of the eval run. |
+
+#### `vapi evals get`
+
+Returns the eval definition identified by its ID.
+
+`GET /eval/{id}`
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `--id` | `string (uuid)` | Yes | The unique identifier of the eval definition. |
+
+#### `vapi evals get-run`
+
+Get Eval Run
+
+`GET /eval/run/{id}`
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `--id` | `string (uuid)` | Yes | The unique identifier of the eval run. |
+
+#### `vapi evals list`
+
+Returns eval definitions for the authenticated organization. Filter results by ID or creation and update timestamps.
+
+`GET /eval`
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `--id` | `string` | No | Filters eval definitions by ID. |
+| `--page` | `number` | No | This is the page number to return. Defaults to 1. |
+| `--sort-order` | `ASC | DESC` | No | This is the sort order for pagination. Defaults to 'DESC'. |
+| `--sort-by` | `createdAt | duration | cost` | No | This is the column to sort by. Defaults to 'createdAt'. |
+| `--limit` | `number` | No | This is the maximum number of items to return. Defaults to 100. |
+| `--created-at-gt` | `string (date-time)` | No | This will return items where the createdAt is greater than the specified value. |
+| `--created-at-lt` | `string (date-time)` | No | This will return items where the createdAt is less than the specified value. |
+| `--created-at-ge` | `string (date-time)` | No | This will return items where the createdAt is greater than or equal to the specified value. |
+| `--created-at-le` | `string (date-time)` | No | This will return items where the createdAt is less than or equal to the specified value. |
+| `--updated-at-gt` | `string (date-time)` | No | This will return items where the updatedAt is greater than the specified value. |
+| `--updated-at-lt` | `string (date-time)` | No | This will return items where the updatedAt is less than the specified value. |
+| `--updated-at-ge` | `string (date-time)` | No | This will return items where the updatedAt is greater than or equal to the specified value. |
+| `--updated-at-le` | `string (date-time)` | No | This will return items where the updatedAt is less than or equal to the specified value. |
+
+#### `vapi evals list-runs`
+
+Returns eval runs for the authenticated organization. Filter results by ID or creation and update timestamps.
+
+`GET /eval/run`
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `--sort-by` | `createdAt` | No |  |
+| `--search` | `string` | No | Literal, case-insensitive search across eval and assistant names. |
+| `--id` | `string` | No | Filters eval runs by ID. |
+| `--limit` | `number` | No | This is the maximum number of items to return. Defaults to 100. |
+| `--created-at-gt` | `string (date-time)` | No | This will return items where the createdAt is greater than the specified value. |
+| `--created-at-lt` | `string (date-time)` | No | This will return items where the createdAt is less than the specified value. |
+| `--created-at-ge` | `string (date-time)` | No | This will return items where the createdAt is greater than or equal to the specified value. |
+| `--created-at-le` | `string (date-time)` | No | This will return items where the createdAt is less than or equal to the specified value. |
+| `--updated-at-gt` | `string (date-time)` | No | This will return items where the updatedAt is greater than the specified value. |
+| `--updated-at-lt` | `string (date-time)` | No | This will return items where the updatedAt is less than the specified value. |
+| `--updated-at-ge` | `string (date-time)` | No | This will return items where the updatedAt is greater than or equal to the specified value. |
+| `--updated-at-le` | `string (date-time)` | No | This will return items where the updatedAt is less than or equal to the specified value. |
+| `--page` | `number` | No | This is the page number to return. Defaults to 1. |
+| `--sort-order` | `ASC | DESC` | No | This is the sort order for pagination. Defaults to 'DESC'. |
+
+#### `vapi evals update`
 
 Update Eval
 
@@ -7307,9 +7307,9 @@ Updates the name of the uploaded file identified by its ID.
 
 ---
 
-### `vapi insight`
+### `vapi insights`
 
-#### `vapi insight create`
+#### `vapi insights create`
 
 Creates a saved reporting insight that queries call data and presents the results as a bar chart, pie chart, line chart, or text value.
 
@@ -7319,7 +7319,7 @@ Creates a saved reporting insight that queries call data and presents the result
 |------|------|----------|-------------|
 | `--json` | `JSON|-` | Yes | Request body as JSON (or `-` to read from stdin) |
 
-#### `vapi insight delete`
+#### `vapi insights delete`
 
 Delete Insight
 
@@ -7329,7 +7329,7 @@ Delete Insight
 |------|------|----------|-------------|
 | `--id` | `string (uuid)` | Yes | The unique identifier of the reporting insight. |
 
-#### `vapi insight get`
+#### `vapi insights get`
 
 Returns the reporting insight identified by its ID.
 
@@ -7339,7 +7339,7 @@ Returns the reporting insight identified by its ID.
 |------|------|----------|-------------|
 | `--id` | `string (uuid)` | Yes | The unique identifier of the reporting insight. |
 
-#### `vapi insight list`
+#### `vapi insights list`
 
 Returns saved reporting insights for the authenticated organization. Filter results by ID or creation and update timestamps.
 
@@ -7361,7 +7361,7 @@ Returns saved reporting insights for the authenticated organization. Filter resu
 | `--updated-at-ge` | `string (date-time)` | No | This will return items where the updatedAt is greater than or equal to the specified value. |
 | `--updated-at-le` | `string (date-time)` | No | This will return items where the updatedAt is less than or equal to the specified value. |
 
-#### `vapi insight preview`
+#### `vapi insights preview`
 
 Runs an insight definition without first saving it, returning a preview of the resulting chart or text value.
 
@@ -7371,7 +7371,7 @@ Runs an insight definition without first saving it, returning a preview of the r
 |------|------|----------|-------------|
 | `--json` | `JSON|-` | Yes | Request body as JSON (or `-` to read from stdin) |
 
-#### `vapi insight run`
+#### `vapi insights run`
 
 Runs a saved reporting insight, optionally overriding its time range and response format.
 
@@ -7428,7 +7428,7 @@ If not provided, defaults to group by day. |
 
 If not provided, defaults to UTC. |
 
-#### `vapi insight update`
+#### `vapi insights update`
 
 Update Insight
 
@@ -7438,85 +7438,6 @@ Update Insight
 |------|------|----------|-------------|
 | `--id` | `string (uuid)` | Yes | The unique identifier of the reporting insight. |
 | `--json` | `JSON|-` | Yes | Request body as JSON (or `-` to read from stdin) |
-
----
-
-### `vapi observability-scorecard`
-
-#### `vapi observability-scorecard create`
-
-Creates a scorecard containing metrics, scoring conditions, and optional links to assistants whose calls should be evaluated.
-
-`POST /observability/scorecard`
-
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `--json` | `JSON|-` | No | Request body as JSON (or `-` to read from stdin) |
-| `--assistant-ids` | `string[]` | No | These are the assistant IDs that this scorecard is linked to.
-When linked to assistants, this scorecard will be available for evaluation during those assistants' calls. |
-| `--description` | `string` | No | This is the description of the scorecard. It is only for user reference and will not be used for any evaluation. |
-| `--metrics` | `object[]` | Yes | These are the metrics that will be used to evaluate the scorecard.
-Each metric will have a set of conditions and points that will be used to generate the score. |
-| `--name` | `string` | No | This is the name of the scorecard. It is only for user reference and will not be used for any evaluation. |
-
-#### `vapi observability-scorecard delete`
-
-Delete Scorecard
-
-`DELETE /observability/scorecard/{id}`
-
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `--id` | `string` | Yes | The unique identifier of the scorecard. |
-
-#### `vapi observability-scorecard get`
-
-Get Scorecard
-
-`GET /observability/scorecard/{id}`
-
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `--id` | `string` | Yes | The unique identifier of the scorecard. |
-
-#### `vapi observability-scorecard list`
-
-Returns scorecards for the authenticated organization. Filter results by ID or creation and update timestamps.
-
-`GET /observability/scorecard`
-
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `--id` | `string` | No | Filters scorecards by ID. |
-| `--page` | `number` | No | This is the page number to return. Defaults to 1. |
-| `--sort-order` | `ASC | DESC` | No | This is the sort order for pagination. Defaults to 'DESC'. |
-| `--sort-by` | `createdAt | duration | cost` | No | This is the column to sort by. Defaults to 'createdAt'. |
-| `--limit` | `number` | No | This is the maximum number of items to return. Defaults to 100. |
-| `--created-at-gt` | `string (date-time)` | No | This will return items where the createdAt is greater than the specified value. |
-| `--created-at-lt` | `string (date-time)` | No | This will return items where the createdAt is less than the specified value. |
-| `--created-at-ge` | `string (date-time)` | No | This will return items where the createdAt is greater than or equal to the specified value. |
-| `--created-at-le` | `string (date-time)` | No | This will return items where the createdAt is less than or equal to the specified value. |
-| `--updated-at-gt` | `string (date-time)` | No | This will return items where the updatedAt is greater than the specified value. |
-| `--updated-at-lt` | `string (date-time)` | No | This will return items where the updatedAt is less than the specified value. |
-| `--updated-at-ge` | `string (date-time)` | No | This will return items where the updatedAt is greater than or equal to the specified value. |
-| `--updated-at-le` | `string (date-time)` | No | This will return items where the updatedAt is less than or equal to the specified value. |
-
-#### `vapi observability-scorecard update`
-
-Update Scorecard
-
-`PATCH /observability/scorecard/{id}`
-
-| Flag | Type | Required | Description |
-|------|------|----------|-------------|
-| `--id` | `string` | Yes | The unique identifier of the scorecard. |
-| `--json` | `JSON|-` | No | Request body as JSON (or `-` to read from stdin) |
-| `--assistant-ids` | `string[]` | No | These are the assistant IDs that this scorecard is linked to.
-When linked to assistants, this scorecard will be available for evaluation during those assistants' calls. |
-| `--description` | `string` | No | This is the description of the scorecard. It is only for user reference and will not be used for any evaluation. |
-| `--metrics` | `object[]` | No | These are the metrics that will be used to evaluate the scorecard.
-Each metric will have a set of conditions and points that will be used to generate the score. |
-| `--name` | `string` | No | This is the name of the scorecard. It is only for user reference and will not be used for any evaluation. |
 
 ---
 
@@ -7570,7 +7491,7 @@ Returns phone numbers for the authenticated organization. Filter results by crea
 | `--updated-at-ge` | `string (date-time)` | No | This will return items where the updatedAt is greater than or equal to the specified value. |
 | `--updated-at-le` | `string (date-time)` | No | This will return items where the updatedAt is less than or equal to the specified value. |
 
-#### `vapi phone-numbers list-paginated`
+#### `vapi phone-numbers list-v2`
 
 Returns a paginated list of phone numbers for the authenticated organization. Search by name, number, or SIP URI using a partial, case-insensitive match, and filter by creation or update timestamps.
 
@@ -7679,6 +7600,85 @@ Updates the provider resource identified by its Vapi resource ID.
 | `--provider` | `cartesia | 11labs` | Yes | The provider (e.g., 11labs) |
 | `--resource-name` | `pronunciation-dictionary` | Yes | The resource name (e.g., pronunciation-dictionary) |
 | `--id` | `string (uuid)` | Yes | The unique identifier of the provider resource. |
+
+---
+
+### `vapi scorecards`
+
+#### `vapi scorecards create`
+
+Creates a scorecard containing metrics, scoring conditions, and optional links to assistants whose calls should be evaluated.
+
+`POST /observability/scorecard`
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `--json` | `JSON|-` | No | Request body as JSON (or `-` to read from stdin) |
+| `--assistant-ids` | `string[]` | No | These are the assistant IDs that this scorecard is linked to.
+When linked to assistants, this scorecard will be available for evaluation during those assistants' calls. |
+| `--description` | `string` | No | This is the description of the scorecard. It is only for user reference and will not be used for any evaluation. |
+| `--metrics` | `object[]` | Yes | These are the metrics that will be used to evaluate the scorecard.
+Each metric will have a set of conditions and points that will be used to generate the score. |
+| `--name` | `string` | No | This is the name of the scorecard. It is only for user reference and will not be used for any evaluation. |
+
+#### `vapi scorecards delete`
+
+Delete Scorecard
+
+`DELETE /observability/scorecard/{id}`
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `--id` | `string` | Yes | The unique identifier of the scorecard. |
+
+#### `vapi scorecards get`
+
+Get Scorecard
+
+`GET /observability/scorecard/{id}`
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `--id` | `string` | Yes | The unique identifier of the scorecard. |
+
+#### `vapi scorecards list`
+
+Returns scorecards for the authenticated organization. Filter results by ID or creation and update timestamps.
+
+`GET /observability/scorecard`
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `--id` | `string` | No | Filters scorecards by ID. |
+| `--page` | `number` | No | This is the page number to return. Defaults to 1. |
+| `--sort-order` | `ASC | DESC` | No | This is the sort order for pagination. Defaults to 'DESC'. |
+| `--sort-by` | `createdAt | duration | cost` | No | This is the column to sort by. Defaults to 'createdAt'. |
+| `--limit` | `number` | No | This is the maximum number of items to return. Defaults to 100. |
+| `--created-at-gt` | `string (date-time)` | No | This will return items where the createdAt is greater than the specified value. |
+| `--created-at-lt` | `string (date-time)` | No | This will return items where the createdAt is less than the specified value. |
+| `--created-at-ge` | `string (date-time)` | No | This will return items where the createdAt is greater than or equal to the specified value. |
+| `--created-at-le` | `string (date-time)` | No | This will return items where the createdAt is less than or equal to the specified value. |
+| `--updated-at-gt` | `string (date-time)` | No | This will return items where the updatedAt is greater than the specified value. |
+| `--updated-at-lt` | `string (date-time)` | No | This will return items where the updatedAt is less than the specified value. |
+| `--updated-at-ge` | `string (date-time)` | No | This will return items where the updatedAt is greater than or equal to the specified value. |
+| `--updated-at-le` | `string (date-time)` | No | This will return items where the updatedAt is less than or equal to the specified value. |
+
+#### `vapi scorecards update`
+
+Update Scorecard
+
+`PATCH /observability/scorecard/{id}`
+
+| Flag | Type | Required | Description |
+|------|------|----------|-------------|
+| `--id` | `string` | Yes | The unique identifier of the scorecard. |
+| `--json` | `JSON|-` | No | Request body as JSON (or `-` to read from stdin) |
+| `--assistant-ids` | `string[]` | No | These are the assistant IDs that this scorecard is linked to.
+When linked to assistants, this scorecard will be available for evaluation during those assistants' calls. |
+| `--description` | `string` | No | This is the description of the scorecard. It is only for user reference and will not be used for any evaluation. |
+| `--metrics` | `object[]` | No | These are the metrics that will be used to evaluate the scorecard.
+Each metric will have a set of conditions and points that will be used to generate the score. |
+| `--name` | `string` | No | This is the name of the scorecard. It is only for user reference and will not be used for any evaluation. |
 
 ---
 
@@ -9762,7 +9762,7 @@ Create Simulation Run
 | `--transport` | `object` | No | Transport configuration for the simulation runs |
 | `--transport.provider` | `vapi.websocket | vapi.webchat` | No | Transport provider for the simulation run |
 
-#### `vapi simulation-runs generate-suggestions`
+#### `vapi simulation-runs generate-improvement-suggestions`
 
 Generates AI suggestions for improving the assistant or squad's system prompt, tools, and scenarios, based on the specified run item.
 

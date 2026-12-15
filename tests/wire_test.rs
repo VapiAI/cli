@@ -1180,8 +1180,8 @@ async fn wire_download_pcap() {
 }
 
 #[tokio::test]
-async fn wire_download_call_logs() {
-    run_case("download_call_logs").await;
+async fn wire_download_logs() {
+    run_case("download_logs").await;
 }
 
 #[tokio::test]
@@ -1325,8 +1325,8 @@ async fn wire_create_7() {
 }
 
 #[tokio::test]
-async fn wire_list_paginated() {
-    run_case("list_paginated").await;
+async fn wire_list_v2_1() {
+    run_case("list_v2_1").await;
 }
 
 #[tokio::test]
@@ -1510,8 +1510,8 @@ async fn wire_cancel_item() {
 }
 
 #[tokio::test]
-async fn wire_generate_suggestions() {
-    run_case("generate_suggestions").await;
+async fn wire_generate_improvement_suggestions() {
+    run_case("generate_improvement_suggestions").await;
 }
 
 #[tokio::test]
@@ -1635,8 +1635,8 @@ async fn wire_create_17() {
 }
 
 #[tokio::test]
-async fn wire_ensure_metrics_overview() {
-    run_case("ensure_metrics_overview").await;
+async fn wire_get_metrics_overview() {
+    run_case("get_metrics_overview").await;
 }
 
 #[tokio::test]
@@ -1695,8 +1695,8 @@ async fn wire_list_runs() {
 }
 
 #[tokio::test]
-async fn wire_run_2() {
-    run_case("run_2").await;
+async fn wire_create_run() {
+    run_case("create_run").await;
 }
 
 #[tokio::test]
@@ -1860,8 +1860,8 @@ async fn wire_download_pcap_error() {
 }
 
 #[tokio::test]
-async fn wire_download_call_logs_error() {
-    run_case("download_call_logs_error").await;
+async fn wire_download_logs_error() {
+    run_case("download_logs_error").await;
 }
 
 #[tokio::test]
@@ -2005,8 +2005,8 @@ async fn wire_create_7_error() {
 }
 
 #[tokio::test]
-async fn wire_list_paginated_error() {
-    run_case("list_paginated_error").await;
+async fn wire_list_v2_1_error() {
+    run_case("list_v2_1_error").await;
 }
 
 #[tokio::test]
@@ -2190,8 +2190,8 @@ async fn wire_cancel_item_error() {
 }
 
 #[tokio::test]
-async fn wire_generate_suggestions_error() {
-    run_case("generate_suggestions_error").await;
+async fn wire_generate_improvement_suggestions_error() {
+    run_case("generate_improvement_suggestions_error").await;
 }
 
 #[tokio::test]
@@ -2315,8 +2315,8 @@ async fn wire_create_17_error() {
 }
 
 #[tokio::test]
-async fn wire_ensure_metrics_overview_error() {
-    run_case("ensure_metrics_overview_error").await;
+async fn wire_get_metrics_overview_error() {
+    run_case("get_metrics_overview_error").await;
 }
 
 #[tokio::test]
@@ -2375,8 +2375,8 @@ async fn wire_list_runs_error() {
 }
 
 #[tokio::test]
-async fn wire_run_2_error() {
-    run_case("run_2_error").await;
+async fn wire_create_run_error() {
+    run_case("create_run_error").await;
 }
 
 #[tokio::test]

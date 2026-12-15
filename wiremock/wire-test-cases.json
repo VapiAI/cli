@@ -455,7 +455,7 @@
       }
     },
     {
-      "id": "download_call_logs",
+      "id": "download_logs",
       "method": "GET",
       "path": "/call/{id}/call-logs",
       "params": {
@@ -1090,7 +1090,7 @@
       }
     },
     {
-      "id": "list_paginated",
+      "id": "list_v2_1",
       "method": "GET",
       "path": "/v2/phone-number",
       "params": {},
@@ -1902,7 +1902,7 @@
       }
     },
     {
-      "id": "generate_suggestions",
+      "id": "generate_improvement_suggestions",
       "method": "POST",
       "path": "/eval/simulation/run/{id}/item/{itemId}/generate",
       "params": {
@@ -2458,7 +2458,7 @@
       }
     },
     {
-      "id": "ensure_metrics_overview",
+      "id": "get_metrics_overview",
       "method": "GET",
       "path": "/reporting/board/default/metrics-overview",
       "params": {},
@@ -2709,7 +2709,7 @@
       }
     },
     {
-      "id": "run_2",
+      "id": "create_run",
       "method": "POST",
       "path": "/eval/run",
       "params": {},
@@ -3451,7 +3451,7 @@
       "expectError": true
     },
     {
-      "id": "download_call_logs_error",
+      "id": "download_logs_error",
       "method": "GET",
       "path": "/call/{id}/call-logs",
       "params": {
@@ -4115,7 +4115,7 @@
       "expectError": true
     },
     {
-      "id": "list_paginated_error",
+      "id": "list_v2_1_error",
       "method": "GET",
       "path": "/v2/phone-number",
       "params": {},
@@ -4964,7 +4964,7 @@
       "expectError": true
     },
     {
-      "id": "generate_suggestions_error",
+      "id": "generate_improvement_suggestions_error",
       "method": "POST",
       "path": "/eval/simulation/run/{id}/item/{itemId}/generate",
       "params": {
@@ -5545,7 +5545,7 @@
       "expectError": true
     },
     {
-      "id": "ensure_metrics_overview_error",
+      "id": "get_metrics_overview_error",
       "method": "GET",
       "path": "/reporting/board/default/metrics-overview",
       "params": {},
@@ -5808,7 +5808,7 @@
       "expectError": true
     },
     {
-      "id": "run_2_error",
+      "id": "create_run_error",
       "method": "POST",
       "path": "/eval/run",
       "params": {},
