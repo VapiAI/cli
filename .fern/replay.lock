@@ -25,7 +25,13 @@ generations:
     cli_version: 5.169.0
     generator_versions:
       fern-cli-generator: 0.59.1
-current_generation: 312c3b5b51442497bb4db10a9fbae4d005eabf87
+  - commit_sha: fb97266b013f737332d54c2587ff30c79f41c3ef
+    tree_hash: 548d926ecd8f08997cd1543e6c0d8520a6c9033d
+    timestamp: 2026-12-15T21:44:31.033Z
+    cli_version: 5.235.0
+    generator_versions:
+      fern-cli-generator: 0.69.0
+current_generation: fb97266b013f737332d54c2587ff30c79f41c3ef
 patches: []
 dismissals:
   - patch_id: patch-24b44f4e
