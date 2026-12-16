@@ -346,7 +346,9 @@ async fn run_device_code(
                 ok.expires_in,
             );
             let stored = bundle.to_keyring_value()?;
-            active_store().set(cli_name, &crate::profiles::keyring_account(scheme), &stored)?;
+            let account = crate::profiles::keyring_account(scheme);
+            let _lock = OAuth2KeyringProvider::credential_lock_async(cli_name, &account).await?;
+            active_store().set(cli_name, &account, &stored)?;
             crate::profiles::note_stored_credential(cli_name, scheme, &stored);
             {
                 let mut err = std::io::stderr().lock();
@@ -848,11 +850,9 @@ async fn exchange_code_and_store(
         ok.expires_in,
     );
     let stored = bundle.to_keyring_value()?;
-    active_store().set(
-        &ctx.cli_name,
-        &crate::profiles::keyring_account(&flow.scheme),
-        &stored,
-    )?;
+    let account = crate::profiles::keyring_account(&flow.scheme);
+    let _lock = OAuth2KeyringProvider::credential_lock_async(&ctx.cli_name, &account).await?;
+    active_store().set(&ctx.cli_name, &account, &stored)?;
     crate::profiles::note_stored_credential(&ctx.cli_name, &flow.scheme, &stored);
     Ok(())
 }
@@ -1343,16 +1343,23 @@ impl OAuth2KeyringProvider {
             .map(|value| value.trim().to_owned()).filter(|value| !value.is_empty())
     }
 
-    async fn refresh_lock(&self, account: &str) -> Result<std::fs::File, CliError> {
+    async fn credential_lock_async(cli_name: &str, account: &str) -> Result<std::fs::File, CliError> {
+        let (cli_name, account) = (cli_name.to_owned(), account.to_owned());
+        tokio::task::spawn_blocking(move || Self::credential_lock(&cli_name, &account))
+            .await.map_err(|error| CliError::Auth(format!("OAuth credential coordination failed: {error}")))?
+    }
+
+    // Login, logout and refresh must serialize writes to the same credential.
+    pub(super) fn credential_lock(cli_name: &str, account: &str) -> Result<std::fs::File, CliError> {
         use sha2::Digest;
         let root = std::env::var_os("XDG_CONFIG_HOME")
             .filter(|value| !value.is_empty()).map(std::path::PathBuf::from)
             .or_else(crate::auth::oauth_common::config_dir)
-            .ok_or_else(|| CliError::Auth("No config directory for OAuth refresh coordination".into()))?;
-        let key = sha2::Sha256::digest(format!("{}\0{}", self.cli_name, account).as_bytes());
+            .ok_or_else(|| CliError::Auth("No config directory for OAuth credential coordination".into()))?;
+        let key = sha2::Sha256::digest(format!("{}\0{}", cli_name, account).as_bytes());
         let name: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
-        let directory = root.join(&self.cli_name).join("oauth-refresh-locks");
-        tokio::task::spawn_blocking(move || {
+        let directory = root.join(cli_name).join("oauth-refresh-locks");
+        (|| {
             std::fs::create_dir_all(&directory)?;
             let mut options = std::fs::OpenOptions::new();
             options.read(true).write(true).create(true).truncate(false);
@@ -1364,8 +1371,8 @@ impl OAuth2KeyringProvider {
             let file = options.open(directory.join(name))?;
             file.lock()?;
             Ok::<_, std::io::Error>(file)
-        }).await.map_err(|error| CliError::Auth(format!("OAuth refresh coordination failed: {error}")))?
-            .map_err(|error| CliError::Auth(format!("Cannot lock OAuth refresh: {error}")))
+        })()
+            .map_err(|error| CliError::Auth(format!("Cannot lock OAuth credential: {error}")))
     }
 
     async fn resolve_async(&self) -> Result<String, CliError> {
@@ -1393,7 +1400,7 @@ impl OAuth2KeyringProvider {
 
         // Hold an OS file lock across the fresh read, rotation, and durable write.
         // Other processes may have rotated the bundle after the cached read above.
-        let _lock = self.refresh_lock(&account).await?;
+        let _lock = Self::credential_lock_async(&self.cli_name, &account).await?;
         let raw = store.get_fresh(&self.cli_name, &account)?.ok_or_else(||
             CliError::Auth(format!("Session removed. Run `{} auth login` again.", self.cli_name)))?;
         let bundle = TokenBundle::parse_or_raw(&raw);

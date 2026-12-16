@@ -30,6 +30,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use crate::auth::builder::SchemeBinding;
 use crate::auth::credential::{AuthCredentialSource, CredentialSlots};
 use crate::auth::keyring_store::active_store;
+use crate::auth::oauth_login::OAuth2KeyringProvider;
 use crate::error::CliError;
 
 // ---------------------------------------------------------------------------
@@ -346,6 +347,7 @@ pub(crate) fn run_token_paste_for(
     let stderr = std::io::stderr();
     let mut err = stderr.lock();
     let account = crate::profiles::keyring_account(scheme_name);
+    let _lock = OAuth2KeyringProvider::credential_lock(cli_name, &account)?;
     active_store().set(cli_name, &account, &stored)?;
     crate::profiles::note_stored_credential(cli_name, scheme_name, &stored);
 
@@ -564,6 +566,7 @@ fn handle_logout(
     // leaves the others alone — otherwise `auth logout` while a profile is
     // active would silently log the user out of every tenant.
     let account = crate::profiles::keyring_account(&scheme);
+    let _lock = OAuth2KeyringProvider::credential_lock(cli_name, &account)?;
     active_store().delete(cli_name, &account)?;
     crate::profiles::note_removed_credential(cli_name, &scheme);
     let _ = writeln!(
@@ -958,6 +961,7 @@ fn run_env_capture(
         None => env_credential(auth_bindings, scheme)
             .ok_or_else(|| from_env_error(cli_name, scheme, "a credential"))?,
     };
+    let _lock = OAuth2KeyringProvider::credential_lock(cli_name, &account)?;
     crate::auth::keyring_store::active_store().set(cli_name, &account, &stored)?;
     crate::profiles::note_stored_credential(cli_name, scheme, &stored);
 

@@ -22,7 +22,9 @@ them again would duplicate the changes.
 `VAPI_TOKEN` supplies an OAuth access token for headless commands without
 saving it. The CLI ignores the old `VAPI_API_KEY` variable. During refresh,
 the CLI locks the profile and rereads its credential so concurrent commands
-can use a newly rotated token. Transient errors preserve the stored credential.
+can use a newly rotated token. Login and logout take the same lock when saving
+or deleting credentials so refresh cannot undo either operation. Transient
+errors preserve the stored credential.
 An invalid grant clears only the unchanged credential. A failed write after
 rotation tells the user to unlock the store and sign in again.
 
