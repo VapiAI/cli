@@ -15,6 +15,7 @@ them again would duplicate the changes.
 | Schema discovery | Reuse definitions when expanding nested API types in schema and JSON help. | Run `scripts/check-performance.py` against a release build. |
 | Attribution | Pass the parsed command to the HTTP client. The HTTP implementation itself is preserved by `.fernignore`. | Run `scripts/smoke-test.py` against the debug build. |
 | OAuth | Accept a temporary `VAPI_TOKEN`, coordinate refreshes per profile and remove Fern branding from browser callbacks. | Run `cargo test --locked --lib auth::` and the smoke tests. |
+| Windows tests | Serialize file references as JSON to escape backslashes and compare skill paths as native paths. Remove these test overrides when Fern fixes both cases. | Run `cargo test --locked --lib openapi::` on Windows. |
 | Publishing | Block public tags that still target staging and bundle both licenses and NOTICE in the six npm packages. | Run `python3 scripts/test-release.py` and `python3 scripts/test-packaging.py`. |
 
 ## Authentication

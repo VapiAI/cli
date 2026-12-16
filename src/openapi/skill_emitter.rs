@@ -659,9 +659,10 @@ mod tests {
     fn generates_shared_and_group_files() {
         let doc = minimal_doc();
         let files = generate_skills(&doc, "testcli", &bindings_for("TEST_API_KEY"), crate::auth::AuthStrategy::default());
-        let names: Vec<String> = files.iter().map(|(p, _)| p.display().to_string()).collect();
-        assert!(names.contains(&"testcli-shared/SKILL.md".to_string()));
-        assert!(names.contains(&"testcli-items/SKILL.md".to_string()));
+        for dir in ["testcli-shared", "testcli-items"] {
+            let expected = PathBuf::from(dir).join("SKILL.md");
+            assert!(files.iter().any(|(path, _)| path == &expected), "Missing {expected:?}");
+        }
         assert_eq!(files.len(), 2);
     }
 
