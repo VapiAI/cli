@@ -41,7 +41,8 @@ class CLITest(unittest.TestCase):
         self.environment = {k: v for k, v in os.environ.items() if not k.startswith('VAPI_')}
         self.environment.pop('CI', None)
         self.environment.update(NO_PROXY='127.0.0.1', FERN_CLI_CREDENTIAL_STORE='file',
-                                XDG_CONFIG_HOME=self.directory.name, APPDATA=self.directory.name)
+                                HOME=self.directory.name, XDG_CONFIG_HOME=self.directory.name,
+                                APPDATA=self.directory.name)
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.server.requests = []
         self.server.status = 200
