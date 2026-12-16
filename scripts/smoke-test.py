@@ -57,7 +57,7 @@ class CLITest(unittest.TestCase):
 
     def cli(self, *arguments, stdin=None, success=True, timeout=20):
         result = subprocess.run([str(BINARY), '--base-url', self.base, *arguments],
-                                input=stdin, text=True, capture_output=True, timeout=timeout,
+                                input=stdin, encoding='utf-8', capture_output=True, timeout=timeout,
                                 env=self.environment, cwd=self.directory.name)
         if success:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -124,7 +124,7 @@ class CLITest(unittest.TestCase):
         flow = spec['components']['securitySchemes']['bearer']['flows']['authorizationCode']
         process = subprocess.Popen([str(BINARY), 'auth', 'login', '--no-browser'],
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT, text=True,
+                                   stderr=subprocess.STDOUT, encoding='utf-8',
                                    env=self.environment, cwd=self.directory.name)
         lines = queue.Queue()
 
