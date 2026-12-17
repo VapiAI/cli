@@ -9,7 +9,7 @@ use fern_cli_sdk::auth::{PkceLoginFlow};
 fn main() {
     let app = CliApp::new("vapi")
         .profiles(ProfilesConfig::new())
-        .login_flow(PkceLoginFlow::new("bearer").client_id("client_01M721J47S27BS1GSXK1780TSR").authorization_url("https://nourishing-mulberry-12-staging.authkit.app/oauth2/authorize").token_url("https://nourishing-mulberry-12-staging.authkit.app/oauth2/token").scopes(["openid", "offline_access"]).redirect_ports([8484, 8485, 8486]).authorization_params([("resource", "https://api-mcp-poc.vapi.local")]).token_params([("resource", "https://api-mcp-poc.vapi.local")]).refresh_params([("resource", "https://api-mcp-poc.vapi.local")]))
+        .login_flow(PkceLoginFlow::new("bearer").client_id("client_01M8SKAN9YC64JF3R6HT78MAXA").authorization_url("https://auth.mcp.vapi.ai/oauth2/authorize").token_url("https://auth.mcp.vapi.ai/oauth2/token").scopes(["openid", "offline_access"]).redirect_ports([8484, 8485, 8486]).authorization_params([("resource", "https://api.vapi.ai")]).token_params([("resource", "https://api.vapi.ai")]).refresh_params([("resource", "https://api.vapi.ai")]))
         .binding(
             OpenApiBinding::new()
                 .spec(include_str!("openapi0.json"))

@@ -44,7 +44,7 @@ parameter-description overlay and import settings directly. This repository
 does not vendor a second API definition or generator configuration.
 
 The CLI's separate Fern API workspace selects public-client OAuth with PKCE,
-refresh, and the staging default server. It does not change the other SDKs'
+refresh, and the production default server. It does not change the other SDKs'
 authentication. Its `openapi-overrides.yml` also makes the provider-resource
 POST's reserved `Content-Type` header optional; explicit `--content-type` remains
 available and JSON requests set their content type through the HTTP stack.
@@ -65,9 +65,9 @@ fern generate --api cli --group cli-sdk --version 1.0.0-beta.1 --preview
 
 The generator remains pinned to `fern-cli-generator` 0.69.0, with profiles and
 wire tests enabled and custom Rust commands disabled. Check generated
-`cli/vapi/main.rs` for `PkceLoginFlow` when changing authentication. The staging
-public client, issuer, resource parameters and default API server must be
-promoted together after live acceptance; see [RELEASING.md](RELEASING.md).
+`cli/vapi/main.rs` for `PkceLoginFlow` when changing authentication. The production
+public client, issuer, resource parameters and default API server must
+match the release guard; see [RELEASING.md](RELEASING.md).
 
 ## Preserve CLI customizations
 
