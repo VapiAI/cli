@@ -3405,6 +3405,13 @@ impl KeyringStore for TypedCredentialStore {
         self.inner.get(service, account)
     }
 
+    fn get_fresh(&self, service: &str, account: &str) -> Result<Option<String>, CliError> {
+        if self.covers(account) {
+            return Ok(Some(self.value.clone()));
+        }
+        self.inner.get_fresh(service, account)
+    }
+
     fn set(&self, service: &str, account: &str, value: &str) -> Result<(), CliError> {
         self.inner.set(service, account, value)
     }

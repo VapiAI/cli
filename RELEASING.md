@@ -1,58 +1,42 @@
 # Releasing
 
-The replacement targets `1.0.0-beta.1`, a breaking major over the Go CLI's 0.2.x
-releases. Opening or merging this draft must not be treated as release readiness.
+The replacement targets `1.0.0`, a breaking major over the Go CLI's 0.2.x
+releases. Merging the CLI does not publish a release.
 The agreed direction is **OAuth authentication and Fern-managed publishing**.
 There is no repository-owned npm/release workflow fallback.
 
-## OAuth beta setup and release gate
+## OAuth setup and release gate
 
-The shared `cli-sdk` group uses CLI generator 0.69.0 to generate
+The shared `cli-sdk` group uses CLI generator 0.71.3 to generate
 public-client authorization-code login with PKCE and automatic refresh.
 `auth-schemes`, `api.auth`, and the matching OAuth OpenAPI security scheme are
 configured together; no handwritten Rust auth or embedded client secret is used.
 
-The staging WorkOS application was created through the Applications API:
+The production WorkOS application is **CLI PKCE**, a public first-party client.
+Its issuer is shared with MCP. The CLI signs in directly using its own client ID
+and a PKCE challenge. It does not use the MCP exchange client or its secret.
 
-| Setting | Value |
+| Setting | Production value |
 | --- | --- |
-| Application | Vapi CLI beta (`connect_app_01M721J47TMJ2T5S0YFMGXS3SS`) |
-| Public client ID | `client_01M721J47S27BS1GSXK1780TSR` |
-| Issuer | `https://nourishing-mulberry-12-staging.authkit.app` |
+| Public client ID | `client_01M8SKAN9YC64JF3R6HT78MAXA` |
+| Issuer | `https://auth.mcp.vapi.ai` |
 | Authorize / token | Issuer plus `/oauth2/authorize` / `/oauth2/token` |
-| Requested scopes | `openid offline_access` (standard OIDC scopes, not application permission slugs) |
-| API resource | `https://api-mcp-poc.vapi.local` (the existing staging API audience) |
+| Requested scopes | `openid offline_access` |
+| API resource and default API | `https://api.vapi.ai` |
 | Callbacks | `http://127.0.0.1:8484/callback`, `:8485/callback`, `:8486/callback` |
-| Default API | `https://staging-api.vapi.ai` |
 
-WorkOS reports first-party and PKCE enabled. An authorization probe redirects to
-Vapi's staging `/oauth/continue`; invalid-code token probes without a client
-secret return `invalid_grant`. These checks do not establish a completed user
-login or successful API access.
+Keep the public client in sync with the API's `WORKOS_CONNECT_CLI_CLIENT_ID`.
+When rotating registrations, update both Fern input files, regenerate, and verify
+the new production values before changing the release guard.
 
-The [companion API/gateway draft](https://app.graphite.com/github/pr/VapiAI/vapi/26299)
-adds explicit acceptance of direct tokens for this
-client through `WORKOS_CONNECT_CLI_CLIENT_ID`; the existing MCP exchange actor
-check remains for delegated tokens. That companion change must deploy before
-live acceptance. Leaving the CLI client setting empty disables direct tokens.
-Do not copy the MCP exchange client's secret into the CLI.
-
-Vapito validation was attempted, but its controller could not check out the
-private `VapiAI/vapi` repository ("Repository not found"). Restore that source
-access before treating live API acceptance as verified.
-
-Before release, validate a real user's login, org selection, authorized read,
-automatic refresh, logout, wrong audience/client, permission denial and org
-isolation. Then provision and verify the production public client and audience,
-and promote the issuer, client ID, resource parameters and default API server
-together. Staging credentials must not become the production CLI configuration.
-API-key login is not a release substitute. Track evidence on
-[PAL-1311](https://linear.app/vapi/issue/PAL-1311/replace-the-vapi-cli-with-a-fern-generated-oauth-beta).
+Before release, validate login, org selection, authorized reads, automatic refresh,
+logout, wrong audience/client, permission denial and org isolation. Track evidence
+on [PAL-1311](https://linear.app/vapi/issue/PAL-1311/replace-the-vapi-cli-with-a-fern-generated-oauth-beta).
 
 ## Fern-managed distribution
 
 The publishing preview succeeded after Fern organization access and the Fern
-GitHub App installation for `VapiAI/cli` were approved. The current preview uses Fern CLI 5.235.0 and generator 0.69.0.
+GitHub App installation for `VapiAI/cli` were approved. The current preview uses Fern CLI 5.235.0 and generator 0.71.3.
 
 | File | Behavior |
 | --- | --- |
@@ -74,7 +58,7 @@ Fern Replay preserves the runtime and publishing customizations.
 For a local publishing preview, run from the docs checkout:
 
 ```bash
-fern generate --api cli --group cli-sdk --version 1.0.0-beta.1 --preview
+fern generate --api cli --group cli-sdk --version 1.0.0 --preview
 ```
 
 Keep `verify.yml` for repository checks and keep Fern's generated publishing
@@ -84,17 +68,12 @@ version tag after the gates below are satisfied.
 ### Release gates
 
 Both generated tag workflows run `python3 scripts/check-release.py` before
-publishing. The guard currently refuses all public tags, including beta tags,
-because this checkout embeds the staging registration. Promote the source
-configuration and regenerate before tagging; do not bypass this guard.
+publishing. Run it locally and verify the compiled binary with `vapi --spec-raw`.
+The guard checks the production client, issuer endpoints, resource on each OAuth
+step and embedded API configuration. Verify Linux, macOS and Windows CI on the
+release commit.
 
-GitHub has reported no PR check runs for this candidate. A repository owner
-must verify that Actions is enabled and that push/PR workflows run before
-merging. Local checks are recorded separately and are not a substitute for
-checks on all three configured runner platforms.
-
-
-1. Complete live OAuth acceptance and production promotion above. Before
+1. Complete live OAuth acceptance above. Before
    switching an installed beta from staging to production, run `vapi auth logout`
    for every saved profile: credential slots are profile-scoped, not keyed by
    issuer/client. Logout removes local credentials; it does not revoke the
@@ -107,7 +86,7 @@ checks on all three configured runner platforms.
    setup actions and, for stable releases, `npx semver`. This does not preserve
    PR #18's separation of build/packing from a minimal privileged publisher.
    The generated release workflow also grants write permissions to planning
-   and build jobs. These files are checked in for review, not release approval.
+   and build jobs. Review these permissions before tagging.
 3. Bootstrap the five npm platform packages if still absent, then configure
    trusted publishing for all six packages. The public registry currently has
    `@vapi-ai/cli` at `latest: 0.2.1`; the five platform names returned 404.
@@ -133,7 +112,7 @@ checks on all three configured runner platforms.
    `CODESIGN_*` secrets; without them those artifacts stay unsigned.
 
 Once these gates are satisfied, publish by pushing a version tag matching
-`Cargo.toml`, such as `v1.0.0-beta.1`. Merging alone does not publish. The actual
+`Cargo.toml`, such as `v1.0.0`. Merging alone does not publish. The actual
 generated workflows listen for tag pushes; creating a GitHub release can also
 create that tag, but no `release: published` event is configured.
 

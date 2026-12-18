@@ -1,37 +1,36 @@
-"""Refuse public release tags while the generated CLI still uses staging OAuth."""
+"""Require production OAuth and API settings for public CLI releases."""
 import argparse
 import json
 from pathlib import Path
 import re
-from urllib.parse import urlsplit
 
-STAGING_CLIENT = 'client_01M721J47S27BS1GSXK1780TSR'
+API = 'https://api.vapi.ai'
+CLIENT = 'client_01M8SKAN9YC64JF3R6HT78MAXA'
+AUTHORIZE = 'https://auth.mcp.vapi.ai/oauth2/authorize'
+TOKEN = 'https://auth.mcp.vapi.ai/oauth2/token'
 
 
 def validate(root):
-    source = (root / 'cli/vapi/main.rs').read_text()
-    for field in ('client_id', 'authorization_url', 'token_url'):
-        matches = re.findall(r'\.' + field + r'\("([^\"]+)"\)', source)
-        if not matches:
-            raise ValueError(f'Cannot verify generated OAuth {field}')
-        for value in matches:
-            if value == STAGING_CLIENT or 'staging' in value.lower():
-                raise ValueError(f'Public release blocked: staging OAuth {field}')
-    resources = re.findall(r'\("resource",\s*"([^\"]+)"\)', source)
-    if not resources:
-        raise ValueError('Cannot verify the generated OAuth API resource')
-    for value in resources:
-        host = urlsplit(value).hostname or ''
-        if host.endswith(('.local', '.test')) or 'staging' in host:
-            raise ValueError('Public release blocked: staging OAuth API resource')
+    source = (root / 'cli/vapi/main.rs').read_text(encoding='utf-8')
+    for field, expected in [('client_id', CLIENT), ('authorization_url', AUTHORIZE), ('token_url', TOKEN)]:
+        matches = re.findall(r'\.' + field + r'\("([^"]+)"\)', source)
+        if matches != [expected]:
+            raise ValueError(f'Cannot verify production OAuth {field}')
+    for phase in ('authorization', 'token', 'refresh'):
+        if f'.{phase}_params([("resource", "{API}")])' not in source:
+            raise ValueError(f'Cannot verify production OAuth {phase} resource')
     specs = sorted((root / 'cli/vapi').glob('openapi*.json'))
     if not specs:
         raise ValueError('Cannot verify the generated API server')
     for spec in specs:
-        server = json.loads(spec.read_text()).get('servers', [{}])[0].get('url', '')
-        host = urlsplit(server).hostname or ''
-        if not host or host.endswith(('.local', '.test')) or 'staging' in host:
-            raise ValueError('Public release blocked: staging or missing default API server')
+        data = json.loads(spec.read_text(encoding='utf-8'))
+        servers = data.get('servers') or []
+        if not servers or servers[0].get('url') != API:
+            raise ValueError('Cannot verify production default API server')
+        flow = data.get('components', {}).get('securitySchemes', {}).get('bearer', {}).get('flows', {}).get('authorizationCode', {})
+        for field, expected in [('authorizationUrl', AUTHORIZE), ('tokenUrl', TOKEN), ('refreshUrl', TOKEN)]:
+            if flow.get(field) != expected:
+                raise ValueError(f'Cannot verify production OpenAPI {field}')
 
 
 if __name__ == '__main__':
@@ -42,4 +41,4 @@ if __name__ == '__main__':
         validate(args.root)
     except (ValueError, OSError, json.JSONDecodeError) as error:
         raise SystemExit(str(error)) from error
-    print('Generated OAuth and default API settings contain no staging registration.')
+    print('Generated OAuth and default API settings match production.')

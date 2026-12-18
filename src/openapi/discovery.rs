@@ -833,8 +833,9 @@ pub struct RestMethod {
     #[serde(skip)]
     pub response_fields: Option<crate::table_columns::KnownFields>,
     /// The response is one resource, so table, CSV and JSONL output show
-    /// it as a record. Set under [`ListResponses::Annotated`](super::ListResponses)
-    /// for operations without `x-fern-pagination`.
+    /// it as a record. Set by `x-fern-cli-response: record`, or under
+    /// [`ListResponses::Annotated`](super::ListResponses) for operations
+    /// without `x-fern-pagination`.
     #[serde(skip)]
     pub record_response: bool,
     /// Resolved `x-fern-streaming` extension. `None` means the operation
@@ -1359,6 +1360,14 @@ pub struct FernEnumValue {
     pub description: Option<String>,
 }
 
+/// JSON Schema `additionalProperties` constraint on an object schema.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum AdditionalProperties {
+    Bool(bool),
+    Schema(Box<JsonSchemaProperty>),
+}
+
 /// JSON Schema definition for request/response bodies.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -1410,7 +1419,7 @@ pub struct JsonSchema {
     pub any_of: Vec<JsonSchemaProperty>,
     #[serde(default)]
     pub all_of: Vec<JsonSchemaProperty>,
-    pub additional_properties: Option<Box<JsonSchemaProperty>>,
+    pub additional_properties: Option<AdditionalProperties>,
 }
 
 /// A property within a JSON Schema.
@@ -1479,7 +1488,7 @@ pub struct JsonSchemaProperty {
     /// JSON Schema composition: `allOf`.
     #[serde(default)]
     pub all_of: Vec<JsonSchemaProperty>,
-    pub additional_properties: Option<Box<JsonSchemaProperty>>,
+    pub additional_properties: Option<AdditionalProperties>,
 }
 
 #[cfg(test)]

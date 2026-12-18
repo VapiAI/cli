@@ -269,6 +269,46 @@ pub(crate) fn config_dir() -> Option<PathBuf> {
     }
 }
 
+#[cfg(test)]
+pub(super) struct TestConfigDir {
+    _dir: tempfile::TempDir,
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+#[cfg(test)]
+impl TestConfigDir {
+    pub(super) fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut keys = vec!["HOME"];
+        if cfg!(windows) {
+            keys.push("APPDATA");
+        } else if !cfg!(target_os = "macos") {
+            keys.push("XDG_CONFIG_HOME");
+        }
+        let previous = keys
+            .into_iter()
+            .map(|key| {
+                let value = std::env::var_os(key);
+                std::env::set_var(key, dir.path());
+                (key, value)
+            })
+            .collect();
+        Self { _dir: dir, previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestConfigDir {
+    fn drop(&mut self) {
+        for (key, value) in &self.previous {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
 /// Unlinks a temp file on drop unless [`TempFileGuard::disarm`]ed. Covers
 /// every early return *and* a panic between creating the temp file and
 /// renaming it into place.

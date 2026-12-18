@@ -31,7 +31,7 @@ use std::time::Duration;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
-use crate::auth::keyring_store::active_store;
+use crate::auth::keyring_store::{active_store, lock_credential};
 use crate::auth::login::{LoginContext, LoginFlow};
 use crate::auth::oauth_common::{
     parse_oauth_error_body, token_http_client, truncate_body, TokenSuccessBody,
@@ -346,10 +346,7 @@ async fn run_device_code(
                 ok.expires_in,
             );
             let stored = bundle.to_keyring_value()?;
-            let account = crate::profiles::keyring_account(scheme);
-            let _lock = OAuth2KeyringProvider::credential_lock_async(cli_name, &account).await?;
-            active_store().set(cli_name, &account, &stored)?;
-            crate::profiles::note_stored_credential(cli_name, scheme, &stored);
+            save_login(cli_name, scheme, stored).await?;
             {
                 let mut err = std::io::stderr().lock();
                 let _ = writeln!(
@@ -850,10 +847,20 @@ async fn exchange_code_and_store(
         ok.expires_in,
     );
     let stored = bundle.to_keyring_value()?;
-    let account = crate::profiles::keyring_account(&flow.scheme);
-    let _lock = OAuth2KeyringProvider::credential_lock_async(&ctx.cli_name, &account).await?;
-    active_store().set(&ctx.cli_name, &account, &stored)?;
-    crate::profiles::note_stored_credential(&ctx.cli_name, &flow.scheme, &stored);
+    save_login(&ctx.cli_name, &flow.scheme, stored).await?;
+    Ok(())
+}
+
+// Use Fern's refresh/logout lock for the write only. Never hold it during browser login.
+async fn save_login(service: &str, scheme: &str, stored: String) -> Result<(), CliError> {
+    let account = crate::profiles::keyring_account(scheme);
+    let name = service.to_owned();
+    let lock_account = account.clone();
+    let _lock = tokio::task::spawn_blocking(move || lock_credential(&name, &lock_account))
+        .await
+        .map_err(|e| CliError::Auth(format!("Could not lock saved credentials: {e}")))??;
+    active_store().set(service, &account, &stored)?;
+    crate::profiles::note_stored_credential(service, scheme, &stored);
     Ok(())
 }
 
@@ -1171,10 +1178,6 @@ enum CallbackOutcome<'a> {
     },
 }
 
-/// The Fern leaf, as inline SVG. Everything in these pages is inlined on purpose: the loopback
-/// listener has no CDN behind it, and a hosted asset is one corp proxy away from a broken image on
-/// the last screen of `auth login`.
-
 /// The pages the loopback listener serves when no hosted page is configured. Self-contained: no
 /// external stylesheet, font, or image request, so it renders identically offline and behind a
 /// proxy.
@@ -1343,38 +1346,6 @@ impl OAuth2KeyringProvider {
             .map(|value| value.trim().to_owned()).filter(|value| !value.is_empty())
     }
 
-    async fn credential_lock_async(cli_name: &str, account: &str) -> Result<std::fs::File, CliError> {
-        let (cli_name, account) = (cli_name.to_owned(), account.to_owned());
-        tokio::task::spawn_blocking(move || Self::credential_lock(&cli_name, &account))
-            .await.map_err(|error| CliError::Auth(format!("OAuth credential coordination failed: {error}")))?
-    }
-
-    // Login, logout and refresh must serialize writes to the same credential.
-    pub(super) fn credential_lock(cli_name: &str, account: &str) -> Result<std::fs::File, CliError> {
-        use sha2::Digest;
-        let root = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty()).map(std::path::PathBuf::from)
-            .or_else(crate::auth::oauth_common::config_dir)
-            .ok_or_else(|| CliError::Auth("No config directory for OAuth credential coordination".into()))?;
-        let key = sha2::Sha256::digest(format!("{}\0{}", cli_name, account).as_bytes());
-        let name: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
-        let directory = root.join(cli_name).join("oauth-refresh-locks");
-        (|| {
-            std::fs::create_dir_all(&directory)?;
-            let mut options = std::fs::OpenOptions::new();
-            options.read(true).write(true).create(true).truncate(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let file = options.open(directory.join(name))?;
-            file.lock()?;
-            Ok::<_, std::io::Error>(file)
-        })()
-            .map_err(|error| CliError::Auth(format!("Cannot lock OAuth credential: {error}")))
-    }
-
     async fn resolve_async(&self) -> Result<String, CliError> {
         let environment = self.environment_token();
         if !crate::profiles::outranks_env() {
@@ -1384,13 +1355,14 @@ impl OAuth2KeyringProvider {
         }
         let store = active_store();
         let account = crate::profiles::keyring_account(&self.scheme_name);
-        let raw = crate::auth::credential::read_keyring(&self.cli_name, &account)?;
-        let Some(raw) = raw else {
-            return environment.ok_or_else(|| CliError::Auth(format!(
+        let not_logged_in = || {
+            CliError::Auth(format!(
                 "Not logged in. Run `{} auth login` or set {} to an OAuth access token.",
                 self.cli_name, self.token_env_name()
-            )));
+            ))
         };
+        let raw = crate::auth::credential::read_keyring(&self.cli_name, &account)?.or(environment)
+            .ok_or_else(not_logged_in)?;
 
         let bundle = TokenBundle::parse_or_raw(&raw);
 
@@ -1398,11 +1370,14 @@ impl OAuth2KeyringProvider {
             return Ok(bundle.access_token);
         }
 
-        // Hold an OS file lock across the fresh read, rotation, and durable write.
-        // Other processes may have rotated the bundle after the cached read above.
-        let _lock = Self::credential_lock_async(&self.cli_name, &account).await?;
-        let raw = store.get_fresh(&self.cli_name, &account)?.ok_or_else(||
-            CliError::Auth(format!("Session removed. Run `{} auth login` again.", self.cli_name)))?;
+        let service = self.cli_name.clone();
+        let lock_account = account.clone();
+        let _lock = tokio::task::spawn_blocking(move || lock_credential(&service, &lock_account))
+            .await
+            .map_err(|e| CliError::Auth(format!("Could not lock saved credentials: {e}")))??;
+        let raw = store
+            .get_fresh(&self.cli_name, &account)?
+            .ok_or_else(not_logged_in)?;
         let bundle = TokenBundle::parse_or_raw(&raw);
         if !bundle.is_expired() {
             return Ok(bundle.access_token);
@@ -1436,24 +1411,22 @@ impl OAuth2KeyringProvider {
             .map_err(|e| CliError::Auth(format!("refresh token response body: {e}")))?;
         if !status.is_success() {
             let oauth_error = parse_oauth_error_body(&body);
-            let invalid_grant = status == reqwest::StatusCode::BAD_REQUEST
-                && oauth_error.as_ref().and_then(|error| error.error.as_deref()) == Some("invalid_grant");
-            if invalid_grant {
-                let latest = store.get_fresh(&self.cli_name, &account)?;
-                if latest.as_deref() == Some(raw.as_str()) {
-                    let _ = store.delete(&self.cli_name, &account);
-                } else if let Some(latest) = latest {
-                    let current = TokenBundle::parse_or_raw(&latest);
-                    if !current.is_expired() {
-                        return Ok(current.access_token);
-                    }
-                }
+            let invalid_grant = matches!(status.as_u16(), 400 | 401)
+                && oauth_error.as_ref().and_then(|e| e.error.as_deref()) == Some("invalid_grant");
+            let detail = oauth_error
+                .and_then(|e| e.error_description.or(e.error))
+                .unwrap_or_else(|| truncate_body(&body));
+            if invalid_grant
+                && store.get_fresh(&self.cli_name, &account)?.as_deref() == Some(raw.as_str())
+            {
+                let _ = store.delete(&self.cli_name, &account);
                 return Err(CliError::Auth(format!(
-                    "Your session has expired (invalid_grant). Run `{} auth login` again.", self.cli_name
+                    "Your session has expired ({detail}). Run `{} auth login` again.",
+                    self.cli_name
                 )));
             }
             return Err(CliError::Auth(format!(
-                "OAuth refresh failed (HTTP {status}); stored credentials were retained. Retry the command."
+                "refresh token request failed ({status}): {detail}"
             )));
         }
         let ok: TokenSuccessBody = serde_json::from_str(&body).map_err(|e| {
@@ -1464,6 +1437,14 @@ impl OAuth2KeyringProvider {
             ok.refresh_token.as_deref().or(Some(refresh)),
             ok.expires_in,
         );
+        if store
+            .get_fresh(&self.cli_name, &account)
+            .is_ok_and(|stored| stored.as_deref() != Some(raw.as_str()))
+        {
+            return Err(CliError::Auth(
+                "Saved credentials changed while refreshing. Retry the command.".into(),
+            ));
+        }
         store.set(&self.cli_name, &account, &new_bundle.to_keyring_value()?).map_err(|_| {
             CliError::Auth(format!(
                 "OAuth refresh succeeded, but the rotated credentials could not be saved. Unlock the credential store and run `{} auth login` again.", self.cli_name
@@ -1537,7 +1518,10 @@ impl AuthProvider for OAuth2KeyringProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::keyring_store::{set_active_store, KeyringStore, MockKeyringStore};
+    use crate::auth::keyring_store::{
+        set_active_store, CachingKeyringStore, KeyringStore, MockKeyringStore,
+    };
+    use crate::auth::oauth_common::TestConfigDir;
     use serial_test::serial;
     use std::sync::atomic::{AtomicU32, Ordering};
     use wiremock::matchers::{method, path};
@@ -1721,6 +1705,33 @@ mod tests {
 
     // ---------- OAuth2KeyringProvider ----------
 
+    fn expired_credential() -> (Arc<MockKeyringStore>, String) {
+        let store = Arc::new(MockKeyringStore::new());
+        let mut expired = TokenBundle::from_token_response("old", Some("ref-1"), Some(3600));
+        expired.expires_at = Some(0);
+        let value = expired.to_keyring_value().unwrap();
+        store.set("my-cli", "OAuth2", &value).unwrap();
+        set_active_store(store.clone());
+        (store, value)
+    }
+
+    fn rotated_token_response() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "new-acc",
+            "refresh_token": "ref-2",
+            "expires_in": 3600
+        }))
+    }
+
+    fn test_refresh_provider(server: &MockServer) -> OAuth2KeyringProvider {
+        OAuth2KeyringProvider::new(
+            "OAuth2",
+            "my-cli",
+            &format!("{}/token", server.uri()),
+            "client",
+        )
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[serial]
     async fn provider_uses_cached_unexpired_token() {
@@ -1745,6 +1756,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial]
     async fn provider_refreshes_expired_token() {
+        let _config = TestConfigDir::new();
         let server = MockServer::start().await;
         let mock = Arc::new(MockKeyringStore::new());
         let mut expired = TokenBundle::from_token_response("old", Some("ref-1"), Some(3600));
@@ -1781,64 +1793,6 @@ mod tests {
         let stored: TokenBundle = serde_json::from_str(&mock.get("my-cli", "OAuth2").unwrap().unwrap()).unwrap();
         assert_eq!(stored.access_token, "new-acc");
         assert_eq!(stored.refresh_token.as_deref(), Some("ref-2"));
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn provider_preserves_session_on_transient_refresh_errors() {
-        for status in [429, 500, 503] {
-            let server = MockServer::start().await;
-            let mock = Arc::new(MockKeyringStore::new());
-            let mut expired = TokenBundle::from_token_response("old", Some("refresh"), Some(3600));
-            expired.expires_at = Some(0);
-            let raw = expired.to_keyring_value().unwrap();
-            mock.set("refresh-review", "OAuth2", &raw).unwrap();
-            set_active_store(mock.clone());
-            Mock::given(method("POST")).and(path("/token"))
-                .respond_with(ResponseTemplate::new(status).set_body_json(serde_json::json!({"error":"temporarily_unavailable"})))
-                .mount(&server).await;
-            let provider = OAuth2KeyringProvider::new("OAuth2", "refresh-review", &format!("{}/token", server.uri()), "client");
-            assert!(provider.resolve_async().await.is_err());
-            assert_eq!(mock.get("refresh-review", "OAuth2").unwrap(), Some(raw), "HTTP {status} discarded the session");
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn provider_serializes_rotating_refresh_tokens() {
-        let server = MockServer::start().await;
-        let mock = Arc::new(MockKeyringStore::new());
-        let mut expired = TokenBundle::from_token_response("old", Some("refresh"), Some(3600));
-        expired.expires_at = Some(0);
-        mock.set("refresh-review", "OAuth2", &expired.to_keyring_value().unwrap()).unwrap();
-        set_active_store(mock.clone());
-        Mock::given(method("POST")).and(path("/token"))
-            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(100))
-                .set_body_json(serde_json::json!({"access_token":"fresh","refresh_token":"rotated","expires_in":3600})))
-            .mount(&server).await;
-        let url = format!("{}/token", server.uri());
-        let one = OAuth2KeyringProvider::new("OAuth2", "refresh-review", &url, "client");
-        let two = OAuth2KeyringProvider::new("OAuth2", "refresh-review", &url, "client");
-        let (a, b) = tokio::join!(one.resolve_async(), two.resolve_async());
-        assert_eq!(a.unwrap(), "fresh");
-        assert_eq!(b.unwrap(), "fresh");
-        assert_eq!(server.received_requests().await.unwrap().len(), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[serial]
-    async fn provider_rechecks_the_store_beneath_the_keyring_cache() {
-        let mock = MockKeyringStore::new();
-        let mut expired = TokenBundle::from_token_response("old", Some("refresh"), Some(3600));
-        expired.expires_at = Some(0);
-        mock.set("refresh-review", "OAuth2", &expired.to_keyring_value().unwrap()).unwrap();
-        let cached = Arc::new(crate::auth::keyring_store::CachingKeyringStore::new(mock.clone()));
-        set_active_store(cached);
-        let provider = OAuth2KeyringProvider::new("OAuth2", "refresh-review", "http://127.0.0.1:1/token", "client");
-        assert!(provider.has_credentials());
-        let fresh = TokenBundle::from_token_response("other-process-token", Some("rotated"), Some(3600));
-        mock.set("refresh-review", "OAuth2", &fresh.to_keyring_value().unwrap()).unwrap();
-        assert_eq!(provider.resolve_async().await.unwrap(), "other-process-token");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1884,6 +1838,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial]
     async fn provider_wipes_keyring_when_refresh_fails() {
+        let _config = TestConfigDir::new();
         let server = MockServer::start().await;
         let mock = Arc::new(MockKeyringStore::new());
         let mut expired = TokenBundle::from_token_response("old", Some("stale"), Some(3600));
@@ -1915,6 +1870,192 @@ mod tests {
 
         // Keyring entry was wiped on the failed refresh — user has to log in again.
         assert!(mock.get("my-cli", "OAuth2").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn provider_does_not_clear_credentials_on_other_refresh_errors() {
+        let _config = TestConfigDir::new();
+        for (status, oauth_error) in [
+            (429, "invalid_grant"),
+            (503, "server_error"),
+            (400, "invalid_client"),
+        ] {
+            let server = MockServer::start().await;
+            let (store, old) = expired_credential();
+            Mock::given(method("POST"))
+                .and(path("/token"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(serde_json::json!({
+                    "error": oauth_error
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let error = test_refresh_provider(&server).resolve_async().await.unwrap_err();
+            assert!(error.to_string().contains(&status.to_string()));
+            assert_eq!(
+                store.get("my-cli", "OAuth2").unwrap().as_deref(),
+                Some(old.as_str())
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn concurrent_providers_reuse_the_rotated_token() {
+        let _config = TestConfigDir::new();
+        let server = MockServer::start().await;
+        let (store, _) = expired_credential();
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(rotated_token_response().set_delay(Duration::from_millis(100)))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let first = test_refresh_provider(&server);
+        let second = test_refresh_provider(&server);
+        let (first, second) = tokio::join!(first.resolve_async(), second.resolve_async());
+        assert_eq!(first.unwrap(), "new-acc");
+        assert_eq!(second.unwrap(), "new-acc");
+        let stored = store.get("my-cli", "OAuth2").unwrap().unwrap();
+        assert_eq!(
+            TokenBundle::parse_or_raw(&stored).refresh_token.as_deref(),
+            Some("ref-2")
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn login_waits_for_refresh_and_keeps_the_new_session() {
+        let _config = TestConfigDir::new();
+        let (store, _) = expired_credential();
+        let lock = lock_credential("my-cli", "OAuth2").unwrap().unwrap();
+        let login = save_login("my-cli", "OAuth2", "new-login".into());
+        tokio::pin!(login);
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut login).await.is_err());
+        store.set("my-cli", "OAuth2", "rotated").unwrap();
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(5), login).await.unwrap().unwrap();
+        assert_eq!(store.get("my-cli", "OAuth2").unwrap().as_deref(), Some("new-login"));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn logout_during_refresh_leaves_the_credential_removed() {
+        let _config = TestConfigDir::new();
+        let server = MockServer::start().await;
+        let (store, _) = expired_credential();
+        let request_started = Arc::new(tokio::sync::Notify::new());
+        let notify = request_started.clone();
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(move |_: &wiremock::Request| {
+                notify.notify_one();
+                rotated_token_response().set_delay(Duration::from_millis(250))
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let provider = test_refresh_provider(&server);
+        let logout = async {
+            tokio::time::timeout(Duration::from_secs(5), request_started.notified())
+                .await
+                .unwrap();
+            tokio::task::spawn_blocking(|| {
+                let command = crate::auth::login::build_auth_command()
+                    .try_get_matches_from(["auth", "logout", "--scheme", "OAuth2"])
+                    .unwrap();
+                crate::auth::login::dispatch_auth(&command, "my-cli", &[], &[], &mut Vec::new())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        };
+        let (refresh, ()) = tokio::join!(provider.resolve_async(), logout);
+        assert_eq!(refresh.unwrap(), "new-acc");
+        assert_eq!(store.get("my-cli", "OAuth2").unwrap(), None);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn provider_does_not_restore_a_credential_removed_outside_the_lock() {
+        let _config = TestConfigDir::new();
+        let server = MockServer::start().await;
+        let (store, _) = expired_credential();
+        set_active_store(Arc::new(CachingKeyringStore::new(store.as_ref().clone())));
+        let store_for_response = store.clone();
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(move |_: &wiremock::Request| {
+                store_for_response.delete("my-cli", "OAuth2").unwrap();
+                rotated_token_response()
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        assert!(test_refresh_provider(&server).resolve_async().await.is_err());
+        assert_eq!(store.get("my-cli", "OAuth2").unwrap(), None);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn provider_saves_rotated_token_when_second_fresh_read_fails() {
+        let _config = TestConfigDir::new();
+        #[derive(Debug)]
+        struct FailingSecondFreshRead {
+            inner: Arc<MockKeyringStore>,
+            fresh_reads: AtomicU32,
+        }
+
+        impl KeyringStore for FailingSecondFreshRead {
+            fn get(&self, service: &str, account: &str) -> Result<Option<String>, CliError> {
+                self.inner.get(service, account)
+            }
+
+            fn get_fresh(&self, service: &str, account: &str) -> Result<Option<String>, CliError> {
+                if self.fresh_reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                    return Err(CliError::Auth("Credential read denied".into()));
+                }
+                self.inner.get(service, account)
+            }
+
+            fn set(&self, service: &str, account: &str, value: &str) -> Result<(), CliError> {
+                self.inner.set(service, account, value)
+            }
+
+            fn delete(&self, service: &str, account: &str) -> Result<(), CliError> {
+                self.inner.delete(service, account)
+            }
+
+            fn backend_label(&self) -> String {
+                self.inner.backend_label()
+            }
+        }
+
+        let server = MockServer::start().await;
+        let (store, _) = expired_credential();
+        let failing_store = Arc::new(FailingSecondFreshRead {
+            inner: store.clone(),
+            fresh_reads: AtomicU32::new(0),
+        });
+        set_active_store(failing_store.clone());
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(rotated_token_response())
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let access_token = test_refresh_provider(&server).resolve_async().await.unwrap();
+        assert_eq!(access_token, "new-acc");
+        assert_eq!(failing_store.fresh_reads.load(Ordering::Relaxed), 2);
+        let stored = TokenBundle::parse_or_raw(&store.get("my-cli", "OAuth2").unwrap().unwrap());
+        assert_eq!(stored.access_token, "new-acc");
+        assert_eq!(stored.refresh_token.as_deref(), Some("ref-2"));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2047,6 +2188,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial]
     async fn device_code_login_flow_provider_refreshes_via_token_url() {
+        let _config = TestConfigDir::new();
         let server = MockServer::start().await;
         let mock = Arc::new(MockKeyringStore::new());
         let mut expired = TokenBundle::from_token_response("old", Some("ref-1"), Some(3600));
@@ -2603,13 +2745,17 @@ mod tests {
         });
 
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let error_url = format!(
-            "http://127.0.0.1:{port}/callback?error=access_denied&error_description=%3Cscript%3Ealert(1)%3C/script%3E"
-        );
-        let resp = reqwest::get(error_url).await.expect("request the escaped access-denied page");
-        assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
-        let body = resp.text().await.expect("read the access-denied page");
-        assert!(body.contains("Authorization didn't complete"), "unexpected error page: {body}");
+        let resp = reqwest::Client::new()
+            .get(format!(
+                "http://127.0.0.1:{port}/callback?error=access_denied&error_description=%3Cscript%3Ealert(1)%3C/script%3E"
+            ))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status().as_u16(), 400);
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("Authorization didn't complete"), "{body}");
         assert!(!body.contains("Built with"), "{body}");
         assert!(!body.contains("<script>"), "{body}");
         assert!(body.contains("&lt;script&gt;"), "{body}");
