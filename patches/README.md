@@ -1,4 +1,4 @@
-# Vapi customizations to Fern CLI 0.69.0
+# Vapi customizations to Fern CLI 0.71.3
 
 Start with the [generation instructions](../DEVELOPMENT.md#generate). The
 `cli-sdk` group in VapiAI/docs configures PKCE, profiles, command names,
@@ -14,20 +14,24 @@ them again would duplicate the changes.
 | --- | --- | --- |
 | Schema discovery | Reuse definitions when expanding nested API types in schema and JSON help. | Run `scripts/check-performance.py` against a release build. |
 | Attribution | Pass the parsed command to the HTTP client. The HTTP implementation itself is preserved by `.fernignore`. | Run `scripts/smoke-test.py` against the debug build. |
-| OAuth | Accept a temporary `VAPI_TOKEN`, coordinate refreshes per profile and remove Fern branding from browser callbacks. | Run `cargo test --locked --lib auth::` and the smoke tests. |
-| Windows tests | Serialize file references as JSON to escape backslashes and compare skill paths as native paths. Remove these test overrides when Fern fixes both cases. | Run `cargo test --locked --lib openapi::` on Windows. |
+| OAuth | Accept a temporary `VAPI_TOKEN`, use Fern’s credential lock when saving logins and remove Fern branding from browser callbacks. | Run `cargo test --locked --lib auth::` and the smoke tests. |
 | Publishing | Block public tags that still target staging and bundle both licenses and NOTICE in the six npm packages. | Run `python3 scripts/test-release.py` and `python3 scripts/test-packaging.py`. |
 
 ## Authentication
 
 `VAPI_TOKEN` supplies an OAuth access token for headless commands without
-saving it. The CLI ignores the old `VAPI_API_KEY` variable. During refresh,
-the CLI locks the profile and rereads its credential so concurrent commands
-can use a newly rotated token. Login and logout take the same lock when saving
-or deleting credentials so refresh cannot undo either operation. Transient
-errors preserve the stored credential.
-An invalid grant clears only the unchanged credential. A failed write after
-rotation tells the user to unlock the store and sign in again.
+saving it. The CLI ignores the old `VAPI_API_KEY` variable.
+
+Fern 0.71.3 handles concurrent refreshes, logout and fresh credential reads.
+It also generates the Windows tests with JSON-escaped file references and
+native skill paths. Neither needs a Vapi lockfile implementation or test patch.
+
+Fern checks for a changed credential before writing a refreshed token, but
+login can still write between that check and the save. Vapi uses Fern's
+`lock_credential` for the final login write (PKCE, device code, pasted token
+and environment import). The browser and network calls stay outside the lock.
+Remove these calls once Fern coordinates login writes too. A failed save
+after rotation tells the user to unlock the store and sign in again.
 
 ## What to check on upgrades
 
@@ -36,16 +40,16 @@ rejects that file's embedded test certificate, so merge upstream changes to
 it explicitly. Verify the retained changes after a second generation and
 remove a patch when Fern provides equivalent behavior.
 
-As of 0.69.0 Fern's own root help lists `VAPI_OUTPUT` and
+As of 0.71.3 Fern's own root help lists `VAPI_OUTPUT` and
 `VAPI_USER_AGENT_SUFFIX`. Scoped help points to `vapi --help` and command
 help names `VAPI_RETRIES`. We keep the generated help text. The bounded
 schema renderer in `src/openapi/help.rs` still handles JSON discovery.
 Machine-readable errors on stdout also come from Fern. Check the exit status
 before consuming a command's output.
 
-## Schema reference expansion (CLI generator 0.69.0)
+## Schema reference expansion (CLI generator 0.71.3)
 
-`fern-cli-0.69.0-schema-refs.patch` fixes unbounded memory growth in scoped
+`fern-cli-0.71.3-schema-refs.patch` fixes unbounded memory growth in scoped
 schema discovery, including `vapi assistants list --schema` and
 `vapi assistants create --schema`. The original renderer recursively inlines
 every named reference. Its cycle guard prevents infinite recursion along one
@@ -77,9 +81,9 @@ time, OS-reported peak resident memory, and output size. Build with
 and macOS locally. These checks continue to apply after the patch is replaced
 by an upstream fix.
 
-## Vapi client attribution (CLI generator 0.69.0)
+## Vapi client attribution (CLI generator 0.71.3)
 
-`fern-cli-0.69.0-vapi-client.patch` adds Vapi's first-party attribution to the
+`fern-cli-0.71.3-vapi-client.patch` adds Vapi's first-party attribution to the
 HTTP client for the `vapi` binary:
 
 ```text

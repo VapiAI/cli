@@ -1,13 +1,13 @@
 # Releasing
 
-The replacement targets `1.0.0-beta.1`, a breaking major over the Go CLI's 0.2.x
+The replacement targets `1.0.0`, a breaking major over the Go CLI's 0.2.x
 releases. Merging the CLI does not publish a release.
 The agreed direction is **OAuth authentication and Fern-managed publishing**.
 There is no repository-owned npm/release workflow fallback.
 
-## OAuth beta setup and release gate
+## OAuth setup and release gate
 
-The shared `cli-sdk` group uses CLI generator 0.69.0 to generate
+The shared `cli-sdk` group uses CLI generator 0.71.3 to generate
 public-client authorization-code login with PKCE and automatic refresh.
 `auth-schemes`, `api.auth`, and the matching OAuth OpenAPI security scheme are
 configured together; no handwritten Rust auth or embedded client secret is used.
@@ -36,7 +36,7 @@ on [PAL-1311](https://linear.app/vapi/issue/PAL-1311/replace-the-vapi-cli-with-a
 ## Fern-managed distribution
 
 The publishing preview succeeded after Fern organization access and the Fern
-GitHub App installation for `VapiAI/cli` were approved. The current preview uses Fern CLI 5.235.0 and generator 0.69.0.
+GitHub App installation for `VapiAI/cli` were approved. The current preview uses Fern CLI 5.235.0 and generator 0.71.3.
 
 | File | Behavior |
 | --- | --- |
@@ -58,7 +58,7 @@ Fern Replay preserves the runtime and publishing customizations.
 For a local publishing preview, run from the docs checkout:
 
 ```bash
-fern generate --api cli --group cli-sdk --version 1.0.0-beta.1 --preview
+fern generate --api cli --group cli-sdk --version 1.0.0 --preview
 ```
 
 Keep `verify.yml` for repository checks and keep Fern's generated publishing
@@ -112,7 +112,7 @@ release commit.
    `CODESIGN_*` secrets; without them those artifacts stay unsigned.
 
 Once these gates are satisfied, publish by pushing a version tag matching
-`Cargo.toml`, such as `v1.0.0-beta.1`. Merging alone does not publish. The actual
+`Cargo.toml`, such as `v1.0.0`. Merging alone does not publish. The actual
 generated workflows listen for tag pushes; creating a GitHub release can also
 create that tag, but no `release: published` event is configured.
 

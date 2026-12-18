@@ -60,10 +60,10 @@ For a local preview, clone `VapiAI/docs`, install its pinned Fern CLI with
 Node.js 22+, authenticate to the Vapi Fern organization, and run there:
 
 ```bash
-fern generate --api cli --group cli-sdk --version 1.0.0-beta.1 --preview
+fern generate --api cli --group cli-sdk --version 1.0.0 --preview
 ```
 
-The generator remains pinned to `fern-cli-generator` 0.69.0, with profiles and
+The generator remains pinned to `fern-cli-generator` 0.71.3, with profiles and
 wire tests enabled and custom Rust commands disabled. Check generated
 `cli/vapi/main.rs` for `PkceLoginFlow` when changing authentication. The production
 public client, issuer, resource parameters and default API server must
@@ -85,7 +85,7 @@ Replay for this generator while the schema fix is needed.
 
 `src/http.rs` is also protected by `.fernignore` to retain Vapi request attribution.
 Replay rejects that file when its snapshot contains Fern's embedded public test
-certificate. Keep generator 0.69.0 pinned; when upgrading, compare this HTTP file
+certificate. Keep generator 0.71.3 pinned; when upgrading, compare this HTTP file
 with fresh output and carry forward the attribution changes. The request-header
 smoke tests verify the behavior. Other runtime files remain generated with Replay applied.
 
