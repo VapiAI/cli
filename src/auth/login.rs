@@ -346,6 +346,7 @@ pub(crate) fn run_token_paste_for(
     let stderr = std::io::stderr();
     let mut err = stderr.lock();
     let account = crate::profiles::keyring_account(scheme_name);
+    let _lock = lock_credential(cli_name, &account)?;
     active_store().set(cli_name, &account, &stored)?;
     crate::profiles::note_stored_credential(cli_name, scheme_name, &stored);
 
@@ -1033,6 +1034,7 @@ fn run_env_capture(
         None => env_credential(auth_bindings, scheme)
             .ok_or_else(|| from_env_error(cli_name, scheme, "a credential"))?,
     };
+    let _lock = lock_credential(cli_name, &account)?;
     crate::auth::keyring_store::active_store().set(cli_name, &account, &stored)?;
     crate::profiles::note_stored_credential(cli_name, scheme, &stored);
 
@@ -1124,9 +1126,7 @@ pub fn shadowing_env_vars(
                 _ => None,
             })
             .collect();
-        if !declared.is_empty() {
-            return declared;
-        }
+        return declared;
     }
     let upper_cli = cli_name.to_uppercase().replace('-', "_");
     let upper_scheme = scheme_name.to_uppercase().replace('-', "_");
