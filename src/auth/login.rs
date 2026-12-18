@@ -29,8 +29,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::auth::builder::SchemeBinding;
 use crate::auth::credential::{AuthCredentialSource, CredentialSlots};
-use crate::auth::keyring_store::active_store;
-use crate::auth::oauth_login::OAuth2KeyringProvider;
+use crate::auth::keyring_store::{active_store, lock_credential, KeyringStore};
 use crate::error::CliError;
 
 // ---------------------------------------------------------------------------
@@ -347,7 +346,6 @@ pub(crate) fn run_token_paste_for(
     let stderr = std::io::stderr();
     let mut err = stderr.lock();
     let account = crate::profiles::keyring_account(scheme_name);
-    let _lock = OAuth2KeyringProvider::credential_lock(cli_name, &account)?;
     active_store().set(cli_name, &account, &stored)?;
     crate::profiles::note_stored_credential(cli_name, scheme_name, &stored);
 
@@ -440,7 +438,7 @@ pub fn build_auth_command() -> Command {
                 .arg(
                     Arg::new("scheme")
                         .long("scheme")
-                        .help("Auth scheme name (required when multiple are declared)"),
+                        .help("Auth scheme name (required when multiple schemes have stored credentials)"),
                 ),
         )
         .subcommand(
@@ -561,23 +559,97 @@ fn handle_logout(
     cli_name: &str,
     auth_bindings: &[(String, SchemeBinding)],
 ) -> Result<(), CliError> {
-    let scheme = resolve_scheme_for(matches.get_one::<String>("scheme"), auth_bindings, &[])?;
-    // Logging out under a profile removes *that* profile's credential and
-    // leaves the others alone — otherwise `auth logout` while a profile is
-    // active would silently log the user out of every tenant.
-    let account = crate::profiles::keyring_account(&scheme);
-    let _lock = OAuth2KeyringProvider::credential_lock(cli_name, &account)?;
-    active_store().delete(cli_name, &account)?;
-    crate::profiles::note_removed_credential(cli_name, &scheme);
+    let store = active_store();
+    let scheme = resolve_logout_scheme(
+        matches.get_one::<String>("scheme").map(String::as_str),
+        auth_bindings,
+        cli_name,
+        store.as_ref(),
+    )?;
+    let account = crate::profiles::keyring_account(scheme);
+    let _lock = lock_credential(cli_name, &account)?;
+    store.delete(cli_name, &account)?;
+    crate::profiles::note_removed_credential(cli_name, scheme);
     let _ = writeln!(
         std::io::stderr().lock(),
         "{}",
         green(&format!(
             "✓ Removed credential for {cli_name}:{account} from {}.",
-            active_store().backend_label()
+            store.backend_label()
         ))
     );
     Ok(())
+}
+
+fn resolve_logout_scheme<'a>(
+    explicit: Option<&'a str>,
+    auth_bindings: &'a [(String, SchemeBinding)],
+    cli_name: &str,
+    store: &dyn KeyringStore,
+) -> Result<&'a str, CliError> {
+    if auth_bindings.is_empty() {
+        return explicit.ok_or_else(|| {
+            CliError::Validation(
+                "This CLI does not declare any auth schemes; nothing to log out of.".to_string(),
+            )
+        });
+    }
+    let valid_names = || {
+        auth_bindings
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if let Some(explicit) = explicit {
+        return auth_bindings
+            .iter()
+            .find(|(name, _)| name == explicit)
+            .map(|(name, _)| name.as_str())
+            .ok_or_else(|| {
+                CliError::Validation(format!(
+                    "Unknown auth scheme `{explicit}`. Valid schemes: {}.",
+                    valid_names()
+                ))
+            });
+    }
+    let profile = crate::profiles::active();
+    let borrowed = profile.as_ref().and_then(|profile| {
+        profile
+            .shared_credential_parent
+            .as_deref()
+            .map(|parent| (profile.name.as_str(), parent))
+    });
+    let has_stored_credential = |name: &str| {
+        let account = crate::profiles::keyring_account(name);
+        let stored = store.get(cli_name, &account)?.is_some();
+        if let (true, Some((profile, parent))) = (stored, borrowed) {
+            return Err(CliError::Validation(format!(
+                "Profile `{profile}` shares credentials with parent profile `{parent}`. \
+                 To remove a shared credential, run `{cli_name} --profile={parent} auth logout --scheme {name}`. \
+                 To give `{profile}` its own slot, set its `credential` to a unique name in profiles.toml before logging in.",
+            )));
+        }
+        Ok(stored)
+    };
+    if let [(name, _)] = auth_bindings {
+        if borrowed.is_some() {
+            has_stored_credential(name)?;
+        }
+        return Ok(name);
+    }
+
+    let mut stored_scheme = None;
+    for (name, _) in auth_bindings {
+        if has_stored_credential(name)? && stored_scheme.replace(name.as_str()).is_some() {
+            return Err(CliError::Validation(format!(
+                "Multiple auth schemes declared ({}). Pass --scheme <name> to disambiguate.",
+                valid_names()
+            )));
+        }
+    }
+    stored_scheme
+        .ok_or_else(|| CliError::Validation("No stored credentials to log out of.".to_string()))
 }
 
 fn handle_status<W: Write>(
@@ -678,7 +750,7 @@ fn handle_status<W: Write>(
 }
 
 /// Resolve which scheme name to operate on. With one binding, infer it;
-/// with multiple, require `--scheme`. Used by login + logout.
+/// with multiple, require `--scheme`. Used by login.
 pub(crate) fn resolve_scheme_for(
     explicit: Option<&String>,
     auth_bindings: &[(String, SchemeBinding)],
@@ -961,7 +1033,6 @@ fn run_env_capture(
         None => env_credential(auth_bindings, scheme)
             .ok_or_else(|| from_env_error(cli_name, scheme, "a credential"))?,
     };
-    let _lock = OAuth2KeyringProvider::credential_lock(cli_name, &account)?;
     crate::auth::keyring_store::active_store().set(cli_name, &account, &stored)?;
     crate::profiles::note_stored_credential(cli_name, scheme, &stored);
 
@@ -1053,7 +1124,9 @@ pub fn shadowing_env_vars(
                 _ => None,
             })
             .collect();
-        return declared;
+        if !declared.is_empty() {
+            return declared;
+        }
     }
     let upper_cli = cli_name.to_uppercase().replace('-', "_");
     let upper_scheme = scheme_name.to_uppercase().replace('-', "_");
@@ -1251,6 +1324,7 @@ mod tests {
 
     use super::*;
     use crate::auth::keyring_store::{set_active_store, KeyringStore, MockKeyringStore};
+    use crate::auth::oauth_common::TestConfigDir;
     use serial_test::serial;
 
     /// Sets env vars for the duration of a test and restores their prior
@@ -1918,6 +1992,7 @@ mod tests {
     #[test]
     #[serial]
     fn logout_clears_keyring_entry() {
+        let _config = TestConfigDir::new();
         let mock = Arc::new(MockKeyringStore::new());
         mock.set("my-cli", "OAuth2", "token-abc").unwrap();
         set_active_store(mock.clone());
@@ -1935,6 +2010,112 @@ mod tests {
         let _ = handle_logout; // silence unused warning if other paths shift
 
         assert_eq!(mock.get("my-cli", "OAuth2").unwrap(), None);
+    }
+
+    fn logout_bindings() -> [(String, SchemeBinding); 2] {
+        [
+            (
+                "ApiKey".to_string(),
+                SchemeBinding::Token(AuthCredentialSource::from_env("LOGOUT_TEST_API_KEY")),
+            ),
+            (
+                "OAuth2".to_string(),
+                SchemeBinding::Token(AuthCredentialSource::Missing),
+            ),
+        ]
+    }
+
+    #[test]
+    #[serial]
+    fn logout_infers_the_only_credential_in_the_active_profile() {
+        let _config = TestConfigDir::new();
+        with_profile(Some("active"), || {
+            let mock = Arc::new(MockKeyringStore::new());
+            mock.set("logout-test", "OAuth2#active", "active-token")
+                .unwrap();
+            mock.set("logout-test", "ApiKey#other", "other-token")
+                .unwrap();
+            mock.set("logout-test", "ApiKey", "unprofiled-token")
+                .unwrap();
+            set_active_store(mock.clone());
+
+            let matches = build_auth_command()
+                .try_get_matches_from(["auth", "logout"])
+                .unwrap();
+            let (_, logout) = matches.subcommand().unwrap();
+            handle_logout(logout, "logout-test", &logout_bindings()).unwrap();
+
+            assert_eq!(mock.get("logout-test", "OAuth2#active").unwrap(), None);
+            assert!(mock.get("logout-test", "ApiKey#other").unwrap().is_some());
+            assert!(mock.get("logout-test", "ApiKey").unwrap().is_some());
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn logout_with_no_stored_credential_reports_it() {
+        with_profile(Some("active"), || {
+            let mock = MockKeyringStore::new();
+            let _env = EnvVarGuard::set([("LOGOUT_TEST_API_KEY", "env-only")]);
+            let err =
+                resolve_logout_scheme(None, &logout_bindings(), "logout-test", &mock).unwrap_err();
+            assert!(matches!(
+                err,
+                CliError::Validation(message) if message == "No stored credentials to log out of."
+            ));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn logout_with_multiple_stored_credentials_requires_a_scheme() {
+        with_profile(Some("active"), || {
+            let mock = MockKeyringStore::new();
+            mock.set("logout-test", "ApiKey#active", "key").unwrap();
+            mock.set("logout-test", "OAuth2#active", "token").unwrap();
+            let err =
+                resolve_logout_scheme(None, &logout_bindings(), "logout-test", &mock).unwrap_err();
+            assert!(matches!(
+                err,
+                CliError::Validation(message) if message.contains("Pass --scheme <name>")
+            ));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn logout_rejects_an_unknown_scheme_and_lists_valid_names() {
+        with_profile(None, || {
+            let mock = Arc::new(MockKeyringStore::new());
+            mock.set("logout-test", "anything", "undeclared-token")
+                .unwrap();
+            set_active_store(mock.clone());
+            let matches = build_auth_command()
+                .try_get_matches_from(["auth", "logout", "--scheme", "anything"])
+                .unwrap();
+            let (_, logout) = matches.subcommand().unwrap();
+            let err = handle_logout(logout, "logout-test", &logout_bindings()).unwrap_err();
+            assert!(matches!(
+                err,
+                CliError::Validation(message)
+                    if message == "Unknown auth scheme `anything`. Valid schemes: ApiKey, OAuth2."
+            ));
+            assert!(mock.get("logout-test", "anything").unwrap().is_some());
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn logout_with_a_known_scheme_and_no_credential_is_idempotent() {
+        let _config = TestConfigDir::new();
+        with_profile(None, || {
+            set_active_store(Arc::new(MockKeyringStore::new()));
+            let matches = build_auth_command()
+                .try_get_matches_from(["auth", "logout", "--scheme", "ApiKey"])
+                .unwrap();
+            let (_, logout) = matches.subcommand().unwrap();
+            handle_logout(logout, "logout-test", &logout_bindings()).unwrap();
+        });
     }
 
     #[test]

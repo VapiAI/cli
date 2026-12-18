@@ -44,9 +44,13 @@
 //! the raw token. This module is storage; it does not parse what it stores.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 
 use crate::auth::oauth_common::{atomic_write, config_dir};
 use crate::error::CliError;
@@ -56,7 +60,7 @@ use crate::error::CliError;
 pub trait KeyringStore: Send + Sync + std::fmt::Debug {
     /// Retrieve a stored value, if any.
     fn get(&self, service: &str, account: &str) -> Result<Option<String>, CliError>;
-    /// Read current storage while coordinating a rotating-token refresh.
+    /// Retrieve a stored value without using a process-local cache.
     fn get_fresh(&self, service: &str, account: &str) -> Result<Option<String>, CliError> {
         self.get(service, account)
     }
@@ -73,6 +77,105 @@ pub trait KeyringStore: Send + Sync + std::fmt::Debug {
     fn answers_from_storage(&self, _account: &str) -> bool {
         true
     }
+}
+
+pub(crate) fn lock_credential(service: &str, account: &str) -> Result<Option<File>, CliError> {
+    let dir = match config_dir() {
+        Some(root) => root.join("fern-cli-credential-locks"),
+        #[cfg(unix)]
+        None => std::env::temp_dir().join(format!("fern-cli-credential-locks-{}", effective_uid())),
+        #[cfg(not(unix))]
+        None => std::env::temp_dir()
+            .join("fern-cli-credentials")
+            .join("fern-cli-credential-locks"),
+    };
+    lock_credential_at(&dir, service, account)
+}
+
+#[cfg(unix)]
+fn effective_uid() -> libc::uid_t {
+    // SAFETY: geteuid takes no arguments and has no memory preconditions.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn private_lock_directory(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    let metadata = directory.metadata()?;
+    if metadata.uid() != effective_uid() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    if metadata.mode() & 0o077 != 0 {
+        directory.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn lock_path_creation<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
+            Ok(None)
+        }
+        other => other.map(Some),
+    }
+}
+
+fn create_lock_directory(dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+fn lock_credential_at(dir: &Path, service: &str, account: &str) -> Result<Option<File>, CliError> {
+    let error = |e| CliError::Auth(format!("Could not lock saved credentials: {e}"));
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if lock_path_creation(create_lock_directory(dir)).map_err(error)?.is_none() {
+                return Ok(None);
+            }
+        }
+        Err(e) => return Err(error(e)),
+    }
+    #[cfg(unix)]
+    private_lock_directory(dir).map_err(error)?;
+    let mut hash = Sha256::new();
+    hash.update((service.len() as u64).to_be_bytes());
+    hash.update(service.as_bytes());
+    hash.update(account.as_bytes());
+    // Keep the file in place so processes waiting on it always lock the same file.
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let path = dir.join(format!("{:x}.lock", hash.finalize()));
+    let file = match options.open(&path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let created = options.clone().create_new(true).open(&path);
+            match lock_path_creation(created) {
+                Ok(Some(file)) => file,
+                Ok(None) => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => options.open(&path).map_err(error)?,
+                Err(e) => return Err(error(e)),
+            }
+        }
+        other => other.map_err(error)?,
+    };
+    file.lock().map_err(error)?;
+    Ok(Some(file))
 }
 
 // ---------------------------------------------------------------------------
@@ -743,20 +846,17 @@ impl<S: KeyringStore> std::fmt::Debug for CachingKeyringStore<S> {
 }
 
 impl<S: KeyringStore> KeyringStore for CachingKeyringStore<S> {
-    fn get_fresh(&self, service: &str, account: &str) -> Result<Option<String>, CliError> {
-        self.forget(service, account);
-        let value = self.inner.get_fresh(service, account)?;
-        self.remember(service, account, Ok(value.clone()));
-        Ok(value)
-    }
-
     fn get(&self, service: &str, account: &str) -> Result<Option<String>, CliError> {
         if let Some((read_at, value)) = self.entries().get(&Self::key(service, account)) {
             if read_at.elapsed() < self.ttl {
                 return value.clone().map_err(CliError::Auth);
             }
         }
-        match self.inner.get(service, account) {
+        self.get_fresh(service, account)
+    }
+
+    fn get_fresh(&self, service: &str, account: &str) -> Result<Option<String>, CliError> {
+        match self.inner.get_fresh(service, account) {
             Ok(value) => {
                 self.remember(service, account, Ok(value.clone()));
                 Ok(value)
@@ -997,6 +1097,49 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600, "credential file should be 0600");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn credential_lock_is_private_even_with_an_existing_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join("locks");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = lock_credential_at(&dir, "cli", "scheme#profile").unwrap().unwrap();
+
+        let directory_mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(directory_mode & 0o777, 0o700);
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn lock_creation_only_allows_permission_or_read_only_errors() {
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::ReadOnlyFilesystem] {
+            assert!(lock_path_creation::<()>(Err(kind.into())).unwrap().is_none());
+        }
+        assert!(lock_path_creation::<()>(Err(ErrorKind::NotFound.into())).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_lock_paths_do_not_prevent_auth_but_symlinks_do() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let parent = tempfile::tempdir().unwrap();
+        let readonly = parent.path().join("readonly");
+        std::fs::create_dir(&readonly).unwrap();
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if effective_uid() != 0 {
+            assert!(lock_credential_at(&readonly.join("locks"), "cli", "oauth").unwrap().is_none());
+            assert!(lock_credential_at(&readonly, "cli", "oauth").unwrap().is_none());
+        }
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let linked = parent.path().join("linked");
+        symlink(&readonly, &linked).unwrap();
+        assert!(lock_credential_at(&linked, "cli", "oauth").is_err());
+    }
+
     #[test]
     fn mock_store_roundtrip() {
         let store = MockKeyringStore::new();
@@ -1089,6 +1232,23 @@ mod tests {
             assert_eq!(store.get("svc", "missing").unwrap(), None);
         }
         assert_eq!(mock.reads(), 2, "one read per entry, present or absent");
+    }
+
+    #[test]
+    fn caching_store_can_recheck_changes_from_outside_the_cache() {
+        let mock = Arc::new(CountingMock::default());
+        mock.inner.set("svc", "acct", "old").unwrap();
+        let store = CachingKeyringStore::new(mock.clone());
+        assert_eq!(store.get("svc", "acct").unwrap().as_deref(), Some("old"));
+
+        mock.inner.set("svc", "acct", "rotated").unwrap();
+        assert_eq!(store.get("svc", "acct").unwrap().as_deref(), Some("old"));
+        assert_eq!(
+            store.get_fresh("svc", "acct").unwrap().as_deref(),
+            Some("rotated")
+        );
+        mock.inner.delete("svc", "acct").unwrap();
+        assert_eq!(store.get_fresh("svc", "acct").unwrap(), None);
     }
 
     #[test]

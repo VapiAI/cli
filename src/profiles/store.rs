@@ -682,14 +682,20 @@ pub fn resolve(store: &ProfileStore, name: &str) -> Result<ResolvedProfile, CliE
         chain.push(parent);
     }
 
-    // Fold parents-first so the child's values land last and win.
+    // Fold parents-first so the child's values land last and win. In the
+    // absence of an explicit credential, everyone shares the root's slot.
     let mut resolved = ResolvedProfile {
         name: name.to_string(),
+        credential: chain.last().map(|root| root.name.clone()),
+        shared_credential_parent: chain.first().and_then(|child| child.parent.clone()),
         ..ResolvedProfile::default()
     };
     for entry in chain.iter().rev() {
-        if entry.credential.is_some() {
-            resolved.credential = entry.credential.clone();
+        if let Some(credential) = &entry.credential {
+            if entry.name == name && resolved.credential.as_ref() != Some(credential) {
+                resolved.shared_credential_parent = None;
+            }
+            resolved.credential = Some(credential.clone());
         }
         if entry.oauth_client_id.is_some() {
             resolved.oauth_client_id = entry.oauth_client_id.clone();
@@ -720,21 +726,6 @@ pub fn resolve(store: &ProfileStore, name: &str) -> Result<ResolvedProfile, CliE
         .map(|entry| entry.credential_parameters.clone())
         .unwrap_or_default();
 
-    // A profile with no explicit `credential` anywhere in its chain keys its
-    // keyring slot by the name of the chain's *root* — not its own.
-    //
-    // That is what makes `profiles create acme --parent prod` mean "another
-    // tenant on the same credential", which is the subaccount case the
-    // feature exists for: the child borrows the parent's slot instead of
-    // silently getting an empty one of its own and reporting "not logged
-    // in". A root profile still gets a slot named after itself, so
-    // `profiles create prod` needs no ceremony.
-    if resolved.credential.is_none() {
-        resolved.credential = chain
-            .last()
-            .map(|root| root.name.clone())
-            .or_else(|| Some(name.to_string()));
-    }
     Ok(resolved)
 }
 
@@ -746,6 +737,8 @@ pub struct ResolvedProfile {
     /// Keyring account suffix. Always `Some` after [`resolve`] — it defaults
     /// to the profile's own name.
     pub credential: Option<String>,
+    /// The immediate parent, if it uses the same credential slot.
+    pub shared_credential_parent: Option<String>,
     pub oauth_client_id: Option<String>,
     pub base_url: Option<String>,
     /// Additional retry attempts for this profile. Inherited, unlike

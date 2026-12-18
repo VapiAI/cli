@@ -4956,10 +4956,27 @@ fn validate_value(
     {
         if let Value::Object(obj) = value {
             if has_all_of {
-                let (merged_props, merged_required) = merge_top_level_all_of(schema, doc);
-                validate_properties(obj, &merged_props, &merged_required, doc, path, errors);
+                let (merged_props, merged_required, merged_additional) =
+                    merge_top_level_all_of(schema, doc);
+                validate_properties(
+                    obj,
+                    &merged_props,
+                    &merged_required,
+                    merged_additional.as_ref(),
+                    doc,
+                    path,
+                    errors,
+                );
             } else {
-                validate_properties(obj, &schema.properties, &schema.required, doc, path, errors);
+                validate_properties(
+                    obj,
+                    &schema.properties,
+                    &schema.required,
+                    schema.additional_properties.as_ref(),
+                    doc,
+                    path,
+                    errors,
+                );
             }
         } else {
             errors.push(format!("{path}: Expected object"));
@@ -4984,8 +5001,21 @@ fn validate_value(
             validate_property(value, branch, doc, path, errors);
             return;
         }
+        if schema.additional_properties.is_some() {
+            if let Value::Object(obj) = value {
+                validate_properties(
+                    obj,
+                    &schema.properties,
+                    &schema.required,
+                    schema.additional_properties.as_ref(),
+                    doc,
+                    path,
+                    errors,
+                );
+            }
+        }
         // No `type` keyword, no properties, no `allOf`, no single-branch
-        // union — a free-form or genuine-union component. Nothing to assert.
+        // union — a free-form or genuine-union component. Nothing else to assert.
         return;
     };
     if !check_json_type(value, expected_type, path, errors) {
@@ -5046,6 +5076,29 @@ fn validate_value(
 /// union of `required:` arrays. The schema's own properties are the
 /// final overlay (last-branch-wins per ADR-0004). The returned `Vec` is
 /// sorted so 'Missing required property X' diagnostics surface in
+fn merge_additional_properties(
+    acc: &mut Option<crate::openapi::discovery::AdditionalProperties>,
+    next: Option<&crate::openapi::discovery::AdditionalProperties>,
+) {
+    use crate::openapi::discovery::AdditionalProperties;
+    match next {
+        Some(AdditionalProperties::Bool(false)) => {
+            *acc = Some(AdditionalProperties::Bool(false));
+        }
+        Some(AdditionalProperties::Schema(schema)) => {
+            if !matches!(acc, Some(AdditionalProperties::Bool(false))) {
+                *acc = Some(AdditionalProperties::Schema(schema.clone()));
+            }
+        }
+        Some(AdditionalProperties::Bool(true)) => {
+            if acc.is_none() {
+                *acc = Some(AdditionalProperties::Bool(true));
+            }
+        }
+        None => {}
+    }
+}
+
 /// stable order across runs.
 fn merge_top_level_all_of(
     schema: &crate::openapi::discovery::JsonSchema,
@@ -5053,11 +5106,13 @@ fn merge_top_level_all_of(
 ) -> (
     HashMap<String, crate::openapi::discovery::JsonSchemaProperty>,
     Vec<String>,
+    Option<crate::openapi::discovery::AdditionalProperties>,
 ) {
     let mut props: HashMap<String, crate::openapi::discovery::JsonSchemaProperty> = HashMap::new();
     let mut required: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut additional = None;
     for branch in &schema.all_of {
-        walk_all_of_for_validate(branch, doc, &mut props, &mut required, 0);
+        walk_all_of_for_validate(branch, doc, &mut props, &mut required, &mut additional, 0);
     }
     for (k, v) in &schema.properties {
         props.insert(k.clone(), v.clone());
@@ -5065,9 +5120,10 @@ fn merge_top_level_all_of(
     for r in &schema.required {
         required.insert(r.clone());
     }
+    merge_additional_properties(&mut additional, schema.additional_properties.as_ref());
     let mut required_vec: Vec<String> = required.into_iter().collect();
     required_vec.sort();
-    (props, required_vec)
+    (props, required_vec, additional)
 }
 
 /// Same merge, but for a nested `JsonSchemaProperty` that has
@@ -5085,18 +5141,21 @@ fn merge_property_all_of(
 ) -> (
     HashMap<String, crate::openapi::discovery::JsonSchemaProperty>,
     Vec<String>,
+    Option<crate::openapi::discovery::AdditionalProperties>,
 ) {
     let mut props: HashMap<String, crate::openapi::discovery::JsonSchemaProperty> = HashMap::new();
     let mut required: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut additional = None;
     for branch in &prop.all_of {
-        walk_all_of_for_validate(branch, doc, &mut props, &mut required, 0);
+        walk_all_of_for_validate(branch, doc, &mut props, &mut required, &mut additional, 0);
     }
     for (k, v) in &prop.properties {
         props.insert(k.clone(), v.clone());
     }
+    merge_additional_properties(&mut additional, prop.additional_properties.as_ref());
     let mut required_vec: Vec<String> = required.into_iter().collect();
     required_vec.sort();
-    (props, required_vec)
+    (props, required_vec, additional)
 }
 
 /// Recursion helper for both `merge_top_level_all_of` and
@@ -5108,6 +5167,7 @@ fn walk_all_of_for_validate(
     doc: &RestDescription,
     props: &mut HashMap<String, crate::openapi::discovery::JsonSchemaProperty>,
     required: &mut std::collections::HashSet<String>,
+    additional: &mut Option<crate::openapi::discovery::AdditionalProperties>,
     depth: u8,
 ) {
     // Match `parser::MAX_ALL_OF_DEPTH` — see ADR-0004 § Depth budget for
@@ -5126,7 +5186,7 @@ fn walk_all_of_for_validate(
     if let Some(ref_name) = &branch.schema_ref {
         if let Some(referenced) = doc.schemas.get(ref_name) {
             for inner in &referenced.all_of {
-                walk_all_of_for_validate(inner, doc, props, required, depth + 1);
+                walk_all_of_for_validate(inner, doc, props, required, additional, depth + 1);
             }
             for (k, v) in &referenced.properties {
                 props.insert(k.clone(), v.clone());
@@ -5134,17 +5194,19 @@ fn walk_all_of_for_validate(
             for r in &referenced.required {
                 required.insert(r.clone());
             }
+            merge_additional_properties(additional, referenced.additional_properties.as_ref());
         } else {
             tracing::warn!("allOf branch references unresolvable schema: {ref_name}");
         }
         return;
     }
     for inner in &branch.all_of {
-        walk_all_of_for_validate(inner, doc, props, required, depth + 1);
+        walk_all_of_for_validate(inner, doc, props, required, additional, depth + 1);
     }
     for (k, v) in &branch.properties {
         props.insert(k.clone(), v.clone());
     }
+    merge_additional_properties(additional, branch.additional_properties.as_ref());
     // Inline `JsonSchemaProperty` branches have no `required` (the IR
     // doesn't carry it at this layer). Branch-level required from inline
     // composition is a known gap; see ADR-0004 § Consequences.
@@ -5257,6 +5319,7 @@ fn validate_properties(
     obj: &Map<String, Value>,
     properties: &HashMap<String, crate::openapi::discovery::JsonSchemaProperty>,
     required_keys: &[String],
+    additional_properties: Option<&crate::openapi::discovery::AdditionalProperties>,
     doc: &RestDescription,
     path: &str,
     errors: &mut Vec<String>,
@@ -5268,12 +5331,6 @@ fn validate_properties(
         }
     }
 
-    // An empty properties map means "any additional properties are allowed"
-    // (JSON Schema default when additionalProperties is not explicitly false).
-    if properties.is_empty() {
-        return;
-    }
-
     let valid_keys: std::collections::HashSet<&String> = properties.keys().collect();
 
     for (key, val) in obj {
@@ -5283,16 +5340,23 @@ fn validate_properties(
             format!("{path}.{key}")
         };
 
-        if !valid_keys.contains(key) {
-            errors.push(format!(
-                "{current_path}: Unknown property. Valid properties: {:?}",
-                valid_keys.iter().map(|k| k.as_str()).collect::<Vec<_>>()
-            ));
+        if let Some(prop_schema) = properties.get(key) {
+            validate_property(val, prop_schema, doc, &current_path, errors);
             continue;
         }
 
-        let prop_schema = &properties[key];
-        validate_property(val, prop_schema, doc, &current_path, errors);
+        match additional_properties {
+            Some(crate::openapi::discovery::AdditionalProperties::Bool(false)) => {
+                errors.push(format!(
+                    "{current_path}: Unknown property. Valid properties: {:?}",
+                    valid_keys.iter().map(|k| k.as_str()).collect::<Vec<_>>()
+                ));
+            }
+            Some(crate::openapi::discovery::AdditionalProperties::Schema(ap_schema)) => {
+                validate_property(val, ap_schema, doc, &current_path, errors);
+            }
+            None | Some(crate::openapi::discovery::AdditionalProperties::Bool(true)) => {}
+        }
     }
 }
 
@@ -5411,15 +5475,34 @@ fn validate_property(
     // of this condition lives at `flatten_body_params_prefix`.
     let has_all_of = !prop_schema.all_of.is_empty() && !scalar_all_of;
     if has_all_of
-        || (prop_schema.prop_type.as_deref() == Some("object")
-            && !prop_schema.properties.is_empty())
+        || ((prop_schema.prop_type.as_deref() == Some("object")
+            || prop_schema.prop_type.is_none())
+            && (!prop_schema.properties.is_empty()
+                || prop_schema.additional_properties.is_some()))
     {
         if let Value::Object(obj) = value {
             if has_all_of {
-                let (merged_props, merged_required) = merge_property_all_of(prop_schema, doc);
-                validate_properties(obj, &merged_props, &merged_required, doc, path, errors);
+                let (merged_props, merged_required, merged_additional) =
+                    merge_property_all_of(prop_schema, doc);
+                validate_properties(
+                    obj,
+                    &merged_props,
+                    &merged_required,
+                    merged_additional.as_ref(),
+                    doc,
+                    path,
+                    errors,
+                );
             } else {
-                validate_properties(obj, &prop_schema.properties, &[], doc, path, errors);
+                validate_properties(
+                    obj,
+                    &prop_schema.properties,
+                    &[],
+                    prop_schema.additional_properties.as_ref(),
+                    doc,
+                    path,
+                    errors,
+                );
             }
         } else if has_all_of {
             // Typeless `{allOf: [...]}` property has no `prop_type` to
@@ -8751,6 +8834,9 @@ mod tests {
             JsonSchema {
                 schema_type: Some("object".to_string()),
                 properties,
+                additional_properties: Some(
+                    crate::openapi::discovery::AdditionalProperties::Bool(false),
+                ),
                 ..Default::default()
             },
         );
@@ -8764,6 +8850,297 @@ mod tests {
         let result = validate_body_against_schema(&body, "File", &doc);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Unknown property"));
+    }
+
+    #[test]
+    fn test_validate_body_additional_properties_semantics() {
+        use crate::openapi::discovery::AdditionalProperties;
+
+        let make_schema = |ap: Option<AdditionalProperties>| JsonSchema {
+            schema_type: Some("object".to_string()),
+            required: vec!["name".to_string()],
+            properties: HashMap::from([(
+                "name".to_string(),
+                JsonSchemaProperty {
+                    prop_type: Some("string".to_string()),
+                    ..Default::default()
+                },
+            )]),
+            additional_properties: ap,
+            ..Default::default()
+        };
+
+        let schemas = HashMap::from([
+            ("Omitted".to_string(), make_schema(None)),
+            (
+                "Allowed".to_string(),
+                make_schema(Some(AdditionalProperties::Bool(true))),
+            ),
+            (
+                "Closed".to_string(),
+                make_schema(Some(AdditionalProperties::Bool(false))),
+            ),
+            (
+                "TypedExtra".to_string(),
+                make_schema(Some(AdditionalProperties::Schema(Box::new(
+                    JsonSchemaProperty {
+                        prop_type: Some("integer".to_string()),
+                        ..Default::default()
+                    },
+                )))),
+            ),
+            (
+                "WithNestedTypedExtra".to_string(),
+                JsonSchema {
+                    schema_type: Some("object".to_string()),
+                    properties: HashMap::from([(
+                        "meta".to_string(),
+                        JsonSchemaProperty {
+                            prop_type: Some("object".to_string()),
+                            additional_properties: Some(AdditionalProperties::Schema(Box::new(
+                                JsonSchemaProperty {
+                                    prop_type: Some("string".to_string()),
+                                    ..Default::default()
+                                },
+                            ))),
+                            ..Default::default()
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let doc = RestDescription {
+            schemas,
+            ..Default::default()
+        };
+
+        let body_with_extra = json!({ "name": "ok", "extraField": "value" });
+
+        // Omitted additionalProperties defaults to allowed (OpenAPI / JSON Schema).
+        assert!(
+            validate_body_against_schema(&body_with_extra, "Omitted", &doc).is_ok(),
+            "omitted additionalProperties should allow unlisted fields"
+        );
+        // Declared properties are still validated on open schemas.
+        let bad_declared = json!({ "name": 123, "extraField": "value" });
+        assert!(validate_body_against_schema(&bad_declared, "Omitted", &doc).is_err());
+
+        // Explicit additionalProperties: true allows unlisted fields.
+        assert!(
+            validate_body_against_schema(&body_with_extra, "Allowed", &doc).is_ok(),
+            "additionalProperties: true should allow unlisted fields"
+        );
+
+        // Explicit additionalProperties: false rejects unlisted fields.
+        let err = validate_body_against_schema(&body_with_extra, "Closed", &doc).unwrap_err();
+        assert!(err.to_string().contains("Unknown property"));
+
+        // Typed additionalProperties schema validates unlisted values.
+        let good_typed = json!({ "name": "ok", "extraCount": 42 });
+        assert!(validate_body_against_schema(&good_typed, "TypedExtra", &doc).is_ok());
+        let bad_typed = json!({ "name": "ok", "extraCount": "not-an-int" });
+        let err = validate_body_against_schema(&bad_typed, "TypedExtra", &doc).unwrap_err();
+        assert!(err.to_string().contains("Expected type 'integer'"));
+
+        // Nested map property (no declared `properties`, typed `additionalProperties`).
+        let good_nested = json!({ "meta": { "k": "v" } });
+        assert!(validate_body_against_schema(&good_nested, "WithNestedTypedExtra", &doc).is_ok());
+        let bad_nested = json!({ "meta": { "k": 123 } });
+        let err =
+            validate_body_against_schema(&bad_nested, "WithNestedTypedExtra", &doc).unwrap_err();
+        assert!(err.to_string().contains("Expected type 'string'"));
+    }
+
+    #[test]
+    fn test_validate_body_openapi_parsed_additional_properties() {
+        let yaml = r#"
+openapi: 3.0.3
+info:
+  title: Additional Properties Test
+  version: 1.0.0
+paths:
+  /items:
+    post:
+      operationId: createItem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpenItem'
+      responses:
+        '200':
+          description: ok
+components:
+  schemas:
+    OpenItem:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+    ExplicitTrueItem:
+      type: object
+      additionalProperties: true
+      properties:
+        name:
+          type: string
+    ClosedItem:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+    TypedExtraItem:
+      type: object
+      additionalProperties:
+        type: integer
+      properties:
+        name:
+          type: string
+"#;
+        let doc = crate::openapi::parser::load_openapi_spec(yaml, "test")
+            .expect("parse OpenAPI spec");
+
+        let body = json!({ "name": "widget", "readOnlyId": "abc-123" });
+        assert!(
+            validate_body_against_schema(&body, "OpenItem", &doc).is_ok(),
+            "parsed schema with omitted additionalProperties should accept extra fields"
+        );
+        assert!(
+            validate_body_against_schema(&body, "ExplicitTrueItem", &doc).is_ok(),
+            "parsed schema with additionalProperties: true should accept extra fields"
+        );
+        let err = validate_body_against_schema(&body, "ClosedItem", &doc).unwrap_err();
+        assert!(err.to_string().contains("Unknown property"));
+
+        let good_typed = json!({ "name": "widget", "score": 10 });
+        assert!(validate_body_against_schema(&good_typed, "TypedExtraItem", &doc).is_ok());
+        let bad_typed = json!({ "name": "widget", "score": "ten" });
+        let err = validate_body_against_schema(&bad_typed, "TypedExtraItem", &doc).unwrap_err();
+        assert!(err.to_string().contains("Expected type 'integer'"));
+    }
+
+    #[test]
+    fn test_validate_body_all_of_propagates_branch_additional_properties() {
+        use crate::openapi::discovery::AdditionalProperties;
+
+        let schemas = HashMap::from([
+            (
+                "ClosedBase".to_string(),
+                JsonSchema {
+                    schema_type: Some("object".to_string()),
+                    properties: HashMap::from([(
+                        "id".to_string(),
+                        JsonSchemaProperty {
+                            prop_type: Some("string".to_string()),
+                            ..Default::default()
+                        },
+                    )]),
+                    additional_properties: Some(AdditionalProperties::Bool(false)),
+                    ..Default::default()
+                },
+            ),
+            (
+                "AllOfWrapper".to_string(),
+                JsonSchema {
+                    all_of: vec![JsonSchemaProperty {
+                        schema_ref: Some("ClosedBase".to_string()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let doc = RestDescription {
+            schemas,
+            ..Default::default()
+        };
+
+        assert!(validate_body_against_schema(&json!({ "id": "1" }), "AllOfWrapper", &doc).is_ok());
+        let err = validate_body_against_schema(
+            &json!({ "id": "1", "stray": true }),
+            "AllOfWrapper",
+            &doc,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Unknown property"));
+    }
+
+    #[test]
+    fn test_validate_body_typeless_schema_enforces_additional_properties() {
+        use crate::openapi::discovery::AdditionalProperties;
+
+        let schemas = HashMap::from([
+            (
+                "TypelessClosed".to_string(),
+                JsonSchema {
+                    schema_type: None,
+                    additional_properties: Some(AdditionalProperties::Bool(false)),
+                    ..Default::default()
+                },
+            ),
+            (
+                "TypelessIntMap".to_string(),
+                JsonSchema {
+                    schema_type: None,
+                    additional_properties: Some(AdditionalProperties::Schema(Box::new(
+                        JsonSchemaProperty {
+                            prop_type: Some("integer".to_string()),
+                            ..Default::default()
+                        },
+                    ))),
+                    ..Default::default()
+                },
+            ),
+            (
+                "WithTypelessNested".to_string(),
+                JsonSchema {
+                    schema_type: Some("object".to_string()),
+                    properties: HashMap::from([(
+                        "meta".to_string(),
+                        JsonSchemaProperty {
+                            prop_type: None,
+                            additional_properties: Some(AdditionalProperties::Schema(Box::new(
+                                JsonSchemaProperty {
+                                    prop_type: Some("integer".to_string()),
+                                    ..Default::default()
+                                },
+                            ))),
+                            ..Default::default()
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let doc = RestDescription {
+            schemas,
+            ..Default::default()
+        };
+
+        assert!(validate_body_against_schema(&json!({}), "TypelessClosed", &doc).is_ok());
+        let err = validate_body_against_schema(&json!({ "a": 1 }), "TypelessClosed", &doc)
+            .unwrap_err();
+        assert!(err.to_string().contains("Unknown property"));
+
+        assert!(validate_body_against_schema(&json!({ "a": 1 }), "TypelessIntMap", &doc).is_ok());
+        let err = validate_body_against_schema(&json!({ "a": "x" }), "TypelessIntMap", &doc)
+            .unwrap_err();
+        assert!(err.to_string().contains("Expected type 'integer'"));
+
+        assert!(
+            validate_body_against_schema(&json!({ "meta": { "n": 2 } }), "WithTypelessNested", &doc)
+                .is_ok()
+        );
+        let err = validate_body_against_schema(
+            &json!({ "meta": { "n": "bad" } }),
+            "WithTypelessNested",
+            &doc,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Expected type 'integer'"));
     }
 
     #[test]
@@ -8834,6 +9211,9 @@ mod tests {
             JsonSchema {
                 schema_type: Some("object".to_string()),
                 properties: parent_props,
+                additional_properties: Some(
+                    crate::openapi::discovery::AdditionalProperties::Bool(false),
+                ),
                 ..Default::default()
             },
         );
@@ -9496,6 +9876,9 @@ mod tests {
                         },
                         overlay_branch,
                     ],
+                    additional_properties: Some(
+                        crate::openapi::discovery::AdditionalProperties::Bool(false),
+                    ),
                     ..Default::default()
                 },
             ),
@@ -9549,6 +9932,9 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            additional_properties: Some(
+                crate::openapi::discovery::AdditionalProperties::Bool(false),
+            ),
             ..Default::default()
         };
         let schemas = HashMap::from([
@@ -9618,6 +10004,9 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            additional_properties: Some(
+                crate::openapi::discovery::AdditionalProperties::Bool(false),
+            ),
             ..Default::default()
         };
         let schemas = HashMap::from([

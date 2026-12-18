@@ -661,7 +661,11 @@ mod tests {
         let files = generate_skills(&doc, "testcli", &bindings_for("TEST_API_KEY"), crate::auth::AuthStrategy::default());
         for dir in ["testcli-shared", "testcli-items"] {
             let expected = PathBuf::from(dir).join("SKILL.md");
-            assert!(files.iter().any(|(path, _)| path == &expected), "Missing {expected:?}");
+            assert!(
+                files.iter().any(|(path, _)| path == &expected),
+                "missing {}",
+                expected.display()
+            );
         }
         assert_eq!(files.len(), 2);
     }

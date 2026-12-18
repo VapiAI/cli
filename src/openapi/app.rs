@@ -623,6 +623,10 @@ fn rename_resource_schema_refs(resource: &mut RestResource, renames: &HashMap<St
 
 fn rename_schema_refs(schema: &mut JsonSchema, renames: &HashMap<String, String>) {
     rename_ref(&mut schema.schema_ref, renames);
+    let additional_schema = match &mut schema.additional_properties {
+        Some(crate::openapi::discovery::AdditionalProperties::Schema(ap)) => Some(ap.as_mut()),
+        _ => None,
+    };
     let nested = schema
         .properties
         .values_mut()
@@ -630,7 +634,7 @@ fn rename_schema_refs(schema: &mut JsonSchema, renames: &HashMap<String, String>
         .chain(schema.one_of.iter_mut())
         .chain(schema.any_of.iter_mut())
         .chain(schema.all_of.iter_mut())
-        .chain(schema.additional_properties.as_deref_mut());
+        .chain(additional_schema);
     for prop in nested {
         rename_property_refs(prop, renames);
     }
@@ -638,6 +642,10 @@ fn rename_schema_refs(schema: &mut JsonSchema, renames: &HashMap<String, String>
 
 fn rename_property_refs(prop: &mut JsonSchemaProperty, renames: &HashMap<String, String>) {
     rename_ref(&mut prop.schema_ref, renames);
+    let additional_schema = match &mut prop.additional_properties {
+        Some(crate::openapi::discovery::AdditionalProperties::Schema(ap)) => Some(ap.as_mut()),
+        _ => None,
+    };
     let nested = prop
         .properties
         .values_mut()
@@ -645,7 +653,7 @@ fn rename_property_refs(prop: &mut JsonSchemaProperty, renames: &HashMap<String,
         .chain(prop.one_of.iter_mut())
         .chain(prop.any_of.iter_mut())
         .chain(prop.all_of.iter_mut())
-        .chain(prop.additional_properties.as_deref_mut());
+        .chain(additional_schema);
     for child in nested {
         rename_property_refs(child, renames);
     }
@@ -6044,8 +6052,16 @@ mod tests {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(tmp.path(), b"hello").unwrap();
         let path = tmp.path().to_str().unwrap();
-        let data_ref = serde_json::json!({"content": format!("@data://{path}"), "filename": "a.txt"}).to_string();
-        let text_ref = serde_json::json!({"content": format!("@{path}"), "filename": "b.txt"}).to_string();
+        let data_ref = serde_json::json!({
+            "content": format!("@data://{path}"),
+            "filename": "a.txt",
+        })
+        .to_string();
+        let text_ref = serde_json::json!({
+            "content": format!("@{path}"),
+            "filename": "b.txt",
+        })
+        .to_string();
         let method = object_list_method("attachments");
         let matches = object_list_matches("attachments", &[&data_ref, &text_ref]);
         let result = collect_params_from_flags(&matches, &method, None).unwrap();
@@ -6063,7 +6079,8 @@ mod tests {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(tmp.path(), b"hello").unwrap();
         let path = tmp.path().to_str().unwrap();
-        let value = serde_json::json!([{"type": "text/plain", "value": format!("@{path}")}]).to_string();
+        let value =
+            serde_json::json!([{"type": "text/plain", "value": format!("@{path}")}]).to_string();
         let method = object_list_method("content");
         let matches = object_list_matches("content", &[&value]);
         let result = collect_params_from_flags(&matches, &method, None).unwrap();
