@@ -37,3 +37,6 @@ features = ["rustls"]
 macos-sign = true
 tap = "VapiAI/homebrew-tap"
 formula = "vapi-cli"
+
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
