@@ -95,9 +95,8 @@ release commit.
    for the workflow as currently generated. Recheck these values after the
    credential-boundary fix. Creating packages is a publishing action; this
    preview did not do it.
-4. Configure `HOMEBREW_TAP_TOKEN` with tap write access, or configure Fern's
-   GitHub App distribution option and regenerate. Reconcile the tap's old
-   formula/cask entries with `Formula/vapi-cli.rb` before the stable rollout.
+4. Set up the [Homebrew release app](#homebrew-release-app) and reconcile the
+   tap's old formula and cask entries with `Formula/vapi-cli.rb`.
 5. Before the first stable tag, update and verify the hosted `install.sh` and
    `install.ps1`, the old npm launcher's `install.js`, and the old `vapi update`
    path. They use `releases/latest` and Go-era `cli_<OS>_<arch>` asset names;
@@ -115,6 +114,26 @@ Once these gates are satisfied, publish by pushing a version tag matching
 `Cargo.toml`, such as `v1.0.0`. Merging alone does not publish. The actual
 generated workflows listen for tag pushes; creating a GitHub release can also
 create that tag, but no `release: published` event is configured.
+
+### Homebrew release app
+
+1. Have a VapiAI organization owner or GitHub App manager register a private
+   [GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
+   under VapiAI, such as **Vapi Homebrew Release**. Disable webhooks and grant
+   the app **Contents: Read and write**. Install it on **VapiAI/homebrew-tap**
+   only.
+2. Add the App ID as `PUBLISH_APP_ID` and the full PEM private key as
+   `PUBLISH_APP_PRIVATE_KEY` in
+   [VapiAI/cli Actions secrets](https://github.com/VapiAI/cli/settings/secrets/actions).
+3. Have a tap ruleset administrator place the PR requirement for `main` in
+   its own ruleset and add the app to that ruleset's bypass list with
+   **Always allow**. Keep deletion and force-push restrictions in a ruleset
+   that also applies to the app. The PR requirement continues to apply to
+   other contributors.
+
+On a stable tag, the Homebrew job requests a short-lived token for the tap
+and pushes the formula after GitHub Releases has the archives. For an
+already published tag, GitHub reruns the workflow from that tag's commit.
 
 The beta's npm dist-tag is `beta`, so it does not replace `latest`. Stable
 backports use `backport`; other prereleases use their first identifier.
