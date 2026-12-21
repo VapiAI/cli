@@ -363,17 +363,27 @@ jobs:
       - plan
       - host
     runs-on: "ubuntu-22.04"
+    permissions:
+      contents: read
     env:
-      GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
       PLAN: ${{ needs.plan.outputs.val }}
       GITHUB_USER: "github-actions[bot]"
       GITHUB_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
     if: ${{ !fromJson(needs.plan.outputs.val).announcement_is_prerelease || fromJson(needs.plan.outputs.val).publish_prereleases }}
     steps:
+      - name: Create Homebrew publisher token
+        id: homebrew-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.PUBLISH_APP_ID }}
+          private-key: ${{ secrets.PUBLISH_APP_PRIVATE_KEY }}
+          owner: VapiAI
+          repositories: homebrew-tap
+          permission-contents: write
       - uses: actions/checkout@v6
         with:
           repository: "VapiAI/homebrew-tap"
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          token: ${{ steps.homebrew-token.outputs.token }}
           # Credentials must persist — the final step pushes the formula back.
           persist-credentials: true
           # So we have access to the formula
