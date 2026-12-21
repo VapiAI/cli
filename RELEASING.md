@@ -1,7 +1,8 @@
 # Releasing
 
 The replacement targets `1.0.0`, a breaking major over the Go CLI's 0.2.x
-releases. Merging the CLI does not publish a release.
+releases. Once automatic tagging is configured, merging a new Cargo version
+to `main` queues a release after verification passes.
 The agreed direction is **OAuth authentication and Fern-managed publishing**.
 There is no repository-owned npm/release workflow fallback.
 
@@ -61,9 +62,9 @@ For a local publishing preview, run from the docs checkout:
 fern generate --api cli --group cli-sdk --version 1.0.0 --preview
 ```
 
-Keep `verify.yml` for repository checks and keep Fern's generated publishing
-workflows. Review generation PRs before merging; release only with a matching
-version tag after the gates below are satisfied.
+Keep `verify.yml` for repository checks and automatic tagging, and keep Fern's
+generated publishing workflows. Complete the release gates before merging a
+generation PR that changes the Cargo version.
 
 ### Release gates
 
@@ -111,10 +112,25 @@ release commit.
    byte-identical artifacts. macOS signing in `release.yml` requires all three
    `CODESIGN_*` secrets; without them those artifacts stay unsigned.
 
-Once these gates are satisfied, publish by pushing a version tag matching
-`Cargo.toml`, such as `v1.0.0`. Merging alone does not publish. The actual
-generated workflows listen for tag pushes; creating a GitHub release can also
-create that tag, but no `release: published` event is configured.
+### Automatic release tags
+
+After completing the release gates, set the repository Actions secret
+`RELEASE_TAG_TOKEN` to a fine-grained personal access token scoped to
+`VapiAI/cli` with Contents read and write access. Its owner must be allowed to
+create version tags under the repository's rules. GitHub suppresses downstream
+tag-push workflows when the push uses the default `GITHUB_TOKEN`.
+
+On pushes to `main`, `verify.yml` compares the `[package].version` in
+`Cargo.toml` before and after the push. After verification passes, it runs the
+production release guard and pushes `v<version>` at the verified commit if the
+version changed and has no existing tag. That push starts the GitHub Release
+and npm publishing workflows. A version change without the secret fails the
+tagging job with a configuration error.
+
+For a version already on `main` when this automation is enabled, push the
+matching tag manually at the verified release commit after completing the
+gates. If publishing fails after the tag exists, rerun the failed publishing
+workflow jobs.
 
 The beta's npm dist-tag is `beta`, so it does not replace `latest`. Stable
 backports use `backport`; other prereleases use their first identifier.
