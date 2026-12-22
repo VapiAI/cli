@@ -443,3 +443,13 @@ jobs:
               npm_publish_once --access public
             fi
           fi
+
+  announce-published-release:
+    needs: publish-launcher
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    permissions:
+      contents: read
+      statuses: write
+    uses: VapiAI/docs/.github/workflows/announce-published-release.yml@main
+    secrets:
+      webhook: ${{ secrets.PRODUCTION_RELEASE_OBSERVABILITY_SLACK_WEBHOOK }}
