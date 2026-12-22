@@ -19,3 +19,4 @@ NOTICE
 patches/
 # Retain Vapi attribution; Replay rejects this generated file's test certificate.
 src/http.rs
+.github/workflows/ci.yml

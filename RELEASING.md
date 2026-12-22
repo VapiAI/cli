@@ -53,7 +53,10 @@ Generation is configured in the `cli-sdk` group of
 alongside the server SDKs. Run its **Release CLI** workflow with a version to
 open a generated pull request here. It refreshes runtime and publishing files;
 Fern Replay preserves the runtime and publishing customizations.
-`.fernignore` retains request attribution and the repository-owned docs and checks. No CLI-specific API snapshots are needed.
+`.fernignore` keeps the npm publishing workflow, including its Slack
+announcement, alongside request attribution and the repository-owned docs
+and checks. Review upstream npm workflow changes when upgrading the generator
+and port any needed changes into `ci.yml`.
 
 For a local publishing preview, run from the docs checkout:
 
@@ -64,6 +67,13 @@ fern generate --api cli --group cli-sdk --version 1.0.0 --preview
 Keep `verify.yml` for repository checks and keep Fern's generated publishing
 workflows. Review generation PRs before merging; release only with a matching
 version tag after the gates below are satisfied.
+
+### Release announcements
+
+The primary npm launcher job sends one release announcement after it and all
+five platform publish jobs succeed. See the
+[release observability runbook](https://github.com/VapiAI/docs/blob/main/.github/runbooks/published-release-observability.md)
+for webhook setup and first-release verification.
 
 ### Release gates
 
