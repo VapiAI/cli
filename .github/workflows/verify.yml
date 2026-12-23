@@ -91,16 +91,20 @@ jobs:
       - name: Verify production release configuration
         if: steps.version.outputs.tag != ''
         run: python3 scripts/check-release.py
+      - name: Create CLI release token
+        id: release-token
+        if: steps.version.outputs.tag != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.SDK_RELEASE_APP_ID }}
+          private-key: ${{ secrets.SDK_RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
       - name: Push version tag
         if: steps.version.outputs.tag != ''
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_TAG_TOKEN }}
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
-          if [[ -z "$GH_TOKEN" ]]; then
-            echo "::error::Configure RELEASE_TAG_TOKEN to enable automatic release tags. See RELEASING.md."
-            exit 1
-          fi
           # A push authenticated with GITHUB_TOKEN would suppress both publishing workflows.
           git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
             push origin "$GITHUB_SHA:refs/tags/$RELEASE_TAG"

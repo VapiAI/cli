@@ -114,18 +114,20 @@ release commit.
 
 ### Automatic release tags
 
-After completing the release gates, set the repository Actions secret
-`RELEASE_TAG_TOKEN` to a fine-grained personal access token scoped to
-`VapiAI/cli` with Contents read and write access. Its owner must be allowed to
-create version tags under the repository's rules. GitHub suppresses downstream
-tag-push workflows when the push uses the default `GITHUB_TOKEN`.
+After completing the release gates, add `VapiAI/cli` to the SDK release
+GitHub App installation. Make the `SDK_RELEASE_APP_ID` and
+`SDK_RELEASE_APP_PRIVATE_KEY` Actions secrets available to this repository.
+The app needs Contents read and write and permission to create version tags
+under the repository's rules. The workflow requests a short-lived token
+scoped to the CLI repository. GitHub suppresses downstream tag-push workflows
+when the push uses the default `GITHUB_TOKEN`.
 
 On pushes to `main`, `verify.yml` compares the `[package].version` in
 `Cargo.toml` before and after the push. After verification passes, it runs the
 production release guard and pushes `v<version>` at the verified commit if the
 version changed and has no existing tag. That push starts the GitHub Release
-and npm publishing workflows. A version change without the secret fails the
-tagging job with a configuration error.
+and npm publishing workflows. The release app must be configured before an
+automatic release can create a tag.
 
 For a version already on `main` when this automation is enabled, push the
 matching tag manually at the verified release commit after completing the
