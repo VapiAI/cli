@@ -46,3 +46,65 @@ jobs:
         run: python scripts/check-performance.py
       - name: Test CLI behavior against a local API
         run: python scripts/smoke-test.py
+
+  tag-release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.created
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check for a new Cargo version
+        id: version
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import tomllib
+
+          previous_manifest = subprocess.check_output(
+              ["git", "show", f"{os.environ['BEFORE_SHA']}:Cargo.toml"], text=True
+          )
+          previous_version = tomllib.loads(previous_manifest)["package"]["version"]
+          with Path("Cargo.toml").open("rb") as manifest:
+              version = tomllib.load(manifest)["package"]["version"]
+
+          if version == previous_version:
+              print(f"Cargo version is still {version}.")
+          else:
+              tag = f"v{version}"
+              matching_tags = subprocess.check_output(
+                  ["git", "tag", "--list", tag, version], text=True
+              )
+              if matching_tags:
+                  print(f"Version {version} is already tagged.")
+              else:
+                  with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+                      print(f"tag={tag}", file=output)
+          PY
+      - name: Verify production release configuration
+        if: steps.version.outputs.tag != ''
+        run: python3 scripts/check-release.py
+      - name: Create CLI release token
+        id: release-token
+        if: steps.version.outputs.tag != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.SDK_RELEASE_APP_ID }}
+          private-key: ${{ secrets.SDK_RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - name: Push version tag
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          # A push authenticated with GITHUB_TOKEN would suppress both publishing workflows.
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            push origin "$GITHUB_SHA:refs/tags/$RELEASE_TAG"
