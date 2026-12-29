@@ -89,12 +89,12 @@ fn prune_operation_metadata(spec: &mut Value, removed: &[Value]) {
 }
 
 fn names<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a str> {
-    value
-        .get(key)
-        .and_then(Value::as_sequence)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+    let values: &[Value] = match value.get(key) {
+        Some(Value::Sequence(items)) => items,
+        Some(single) => std::slice::from_ref(single),
+        None => &[],
+    };
+    values.iter().filter_map(Value::as_str)
 }
 
 type Component = (String, String);

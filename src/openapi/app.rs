@@ -4369,15 +4369,11 @@ pub(crate) fn collect_multipart_parts(
 
     let mut parts = Vec::new();
     for field in &method.multipart_fields {
-        // Skip fields whose kebab name collides with a builtin flag — the
-        // arg was never registered so any value would come from the builtin.
         let kebab = crate::text::to_kebab_flag(&field.wire_name);
-        if crate::openapi::commands::is_builtin_flag(&kebab) {
-            continue;
-        }
-
         let values: Vec<String> = match params.remove(&field.wire_name) {
             Some(from_params) => multipart_values_from_params(&from_params, field.repeated),
+            // Reserved fields accept explicit --params but have no dedicated clap flag.
+            None if crate::openapi::commands::is_builtin_flag(&kebab) => continue,
             None if field.repeated => matches
                 .try_get_many::<String>(&field.wire_name)
                 .ok()

@@ -8,12 +8,15 @@ servers: [{url: 'http://127.0.0.1:1'}]
 tags:
   - {name: Catalog, description: Browse items}
   - {name: Workshop, description: Experiment with prototypes}
+x-fern-groups:
+  catalog: {description: Shared group}
+  workshop: {description: Hidden group}
 paths:
   /items:
     get:
       operationId: listItems
       tags: [Catalog]
-      x-fern-sdk-group-name: [catalog]
+      x-fern-sdk-group-name: catalog
       x-fern-sdk-method-name: list
       responses:
         '200':
@@ -37,7 +40,7 @@ paths:
   /items/beta:
     get:
       operationId: betaItem
-      x-fern-sdk-group-name: [catalog]
+      x-fern-sdk-group-name: catalog
       x-fern-sdk-method-name: beta-item
       x-fern-availability: beta
       responses:
@@ -45,7 +48,7 @@ paths:
   /items/preview:
     get:
       operationId: previewItem
-      x-fern-sdk-group-name: [catalog]
+      x-fern-sdk-group-name: catalog
       x-fern-sdk-method-name: preview-item
       x-fern-availability: preview
       responses:
@@ -54,7 +57,7 @@ paths:
     get:
       operationId: exhibitPrototype
       tags: [Workshop]
-      x-fern-sdk-group-name: [workshop]
+      x-fern-sdk-group-name: workshop
       x-fern-sdk-method-name: exhibit
       x-fern-availability: alpha
       responses:
@@ -224,6 +227,8 @@ fn spec_exports_keep_public_and_shared_definitions() {
         assert!(doc["paths"]["/items"]["post"].is_null());
         assert!(doc["paths"]["/items/beta"]["get"].is_mapping());
         assert!(doc["paths"]["/items/preview"]["get"].is_mapping());
+        assert!(doc["x-fern-groups"]["catalog"].is_mapping());
+        assert!(doc["x-fern-groups"]["workshop"].is_null());
         assert!(!default.contains("Workshop"));
         assert!(!default.contains("Prototype"));
         for name in ["Shared", "Node", "Special", "Standalone"] {
@@ -364,6 +369,20 @@ fn query_alpha_flag_is_reserved_only_by_opted_in_apps() {
 fn multipart_alpha_flag_stays_available_without_alpha_mode() {
     let alpha = flag_fixture(true, &["--alpha", "items", "upload", "--schema"]);
     assert!(alpha["input"]["properties"]["alpha"]["flag"].is_null());
+
+    let dry = flag_fixture(
+        true,
+        &[
+            "items",
+            "upload",
+            "--params",
+            r#"{"alpha":"chosen"}"#,
+            "--dry-run",
+        ],
+    );
+    assert_eq!(dry["query_params"], serde_json::json!([]));
+    assert_eq!(dry["multipart_form_data"][0]["name"], "alpha");
+    assert_eq!(dry["multipart_form_data"][0]["value"], "chosen");
 
     let plain = flag_fixture(false, &["items", "upload", "--schema"]);
     assert_eq!(plain["input"]["properties"]["alpha"]["flag"], "--alpha");
