@@ -766,6 +766,7 @@ impl CliApp {
         crate::warn_ignored_dotenv_keys(&ignored_dotenv_keys);
 
         let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+        let _alpha_reservation = crate::cli_args::reserve_alpha_flag(self.alpha.is_some());
         let prepare_error = self.prepare(&args);
         let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
         let mut out = std::io::stdout().lock();
@@ -783,6 +784,7 @@ impl CliApp {
         T: Into<std::ffi::OsString>,
     {
         let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+        let _alpha_reservation = crate::cli_args::reserve_alpha_flag(self.alpha.is_some());
         let prepare_error = self.prepare(&args);
         let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
         let mut out = std::io::stdout().lock();
@@ -804,6 +806,7 @@ impl CliApp {
         W: std::io::Write,
     {
         let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+        let _alpha_reservation = crate::cli_args::reserve_alpha_flag(self.alpha.is_some());
         let prepare_error = self.prepare(&args);
         let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
         rt.block_on(self.run_inner(args, prepare_error, &mut *out, false))
@@ -2250,7 +2253,7 @@ fn graft_merged_subtree(
     for subcmd in binding_cmds {
         for arg in subcmd.get_arguments() {
             let id = arg.get_id().as_str();
-            if !seen_arg_ids.insert(id.to_string()) {
+            if crate::cli_args::collides_with_alpha_flag(id) || !seen_arg_ids.insert(id.to_string()) {
                 continue;
             }
             cli = cli.arg(arg.clone());
@@ -2347,7 +2350,6 @@ fn graft_builtin_command(cli: clap::Command, builtin: clap::Command) -> clap::Co
 /// `user-agent-suffix` is the arg's id, which is stable even when the long
 /// name is renamed via `userAgentSuffixFlag`.
 const ROOT_OWNED_ARG_IDS: &[&str] = &[
-    crate::cli_args::ALPHA_FLAG,
     "format",
     "human",
     "base-url",
@@ -2361,11 +2363,13 @@ const ROOT_OWNED_ARG_IDS: &[&str] = &[
 
 /// True when `id` is a clap arg id the root owns for this binary.
 ///
-/// `profile` is included only when profiles are enabled, matching the
-/// conditional long-name reservation in
+/// The profile and alpha flags are included only when enabled, matching
+/// the conditional long-name reservation in
 /// [`crate::openapi::commands::flag_name_is_reserved`].
 pub(crate) fn root_owns_arg_id(id: &str) -> bool {
-    ROOT_OWNED_ARG_IDS.contains(&id) || crate::profiles::collides_with_profile_flag(id)
+    ROOT_OWNED_ARG_IDS.contains(&id)
+        || crate::profiles::collides_with_profile_flag(id)
+        || crate::cli_args::collides_with_alpha_flag(id)
 }
 
 /// Reject an auth credential source bound to a CLI flag whose clap id the

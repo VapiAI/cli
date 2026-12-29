@@ -286,3 +286,91 @@ fn dynamic_completion_uses_flags_left_of_the_cursor() {
     assert!(!group.contains("prototype"), "{group}");
     assert!(alpha_group.contains("prototype"), "{alpha_group}");
 }
+
+const FLAG_SPEC: &str = r#"
+openapi: 3.0.3
+info: {title: Flag fixture, version: '1'}
+servers: [{url: 'http://127.0.0.1:1'}]
+paths:
+  /items:
+    get:
+      x-fern-sdk-group-name: [items]
+      x-fern-sdk-method-name: list
+      parameters:
+        - {in: query, name: alpha, required: true, schema: {type: string}}
+      responses:
+        '204': {description: OK}
+    post:
+      x-fern-sdk-group-name: [items]
+      x-fern-sdk-method-name: upload
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [alpha]
+              properties:
+                alpha: {type: string}
+      responses:
+        '204': {description: OK}
+"#;
+
+fn flag_fixture(alpha_mode: bool, args: &[&str]) -> Value {
+    let mut app = CliApp::new("fixture").binding(OpenApiBinding::new().spec(FLAG_SPEC));
+    if alpha_mode {
+        app = app.alpha_mode();
+    }
+    let (status, output) = invoke(app, &[&["fixture"], args].concat());
+    assert_eq!(status, 0, "{output}");
+    serde_json::from_str(&output).unwrap()
+}
+
+#[test]
+fn query_alpha_flag_is_reserved_only_by_opted_in_apps() {
+    let alpha = flag_fixture(true, &["items", "list", "--schema"]);
+    assert_eq!(
+        alpha["input"]["properties"]["alpha"]["flag"],
+        "--alpha-param"
+    );
+    let dry = flag_fixture(
+        true,
+        &[
+            "--alpha",
+            "items",
+            "list",
+            "--alpha-param",
+            "chosen",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(
+        dry["query_params"],
+        serde_json::json!([["alpha", "chosen"]])
+    );
+
+    // Run a second app on the same thread to catch a leaked reservation.
+    let plain = flag_fixture(false, &["items", "list", "--schema"]);
+    assert_eq!(plain["input"]["properties"]["alpha"]["flag"], "--alpha");
+    let scoped = flag_fixture(false, &["items", "list", "--alpha", "chosen", "--schema"]);
+    assert_eq!(scoped, plain);
+    let dry = flag_fixture(false, &["items", "list", "--alpha", "chosen", "--dry-run"]);
+    assert_eq!(
+        dry["query_params"],
+        serde_json::json!([["alpha", "chosen"]])
+    );
+}
+
+#[test]
+fn multipart_alpha_flag_stays_available_without_alpha_mode() {
+    let alpha = flag_fixture(true, &["--alpha", "items", "upload", "--schema"]);
+    assert!(alpha["input"]["properties"]["alpha"]["flag"].is_null());
+
+    let plain = flag_fixture(false, &["items", "upload", "--schema"]);
+    assert_eq!(plain["input"]["properties"]["alpha"]["flag"], "--alpha");
+    let dry = flag_fixture(
+        false,
+        &["items", "upload", "--alpha", "chosen", "--dry-run"],
+    );
+    assert_eq!(dry["multipart_form_data"][0]["name"], "alpha");
+    assert_eq!(dry["multipart_form_data"][0]["value"], "chosen");
+}

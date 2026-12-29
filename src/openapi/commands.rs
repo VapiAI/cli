@@ -105,8 +105,7 @@ fn picker_name(cmd: &Command, name: &str) -> String {
 }
 
 /// Names of built-in flags that must not be duplicated by parameter-derived flags.
-pub(crate) const BUILTIN_FLAG_NAMES: &[&str] = &[
-    crate::cli_args::ALPHA_FLAG,
+const BUILTIN_FLAG_NAMES: &[&str] = &[
     "params",
     "output",
     "json",
@@ -128,6 +127,10 @@ pub(crate) const BUILTIN_FLAG_NAMES: &[&str] = &[
     "schema",
     "user-agent-suffix",
 ];
+
+pub(crate) fn is_builtin_flag(name: &str) -> bool {
+    BUILTIN_FLAG_NAMES.contains(&name) || crate::cli_args::collides_with_alpha_flag(name)
+}
 
 /// The non-auth portion of the `--help` footer. Auth env vars are
 /// computed dynamically from bindings by `CliApp::run_async` and
@@ -1404,12 +1407,8 @@ pub(crate) fn positional_arg_id(wire_name: &str) -> String {
 }
 
 pub(crate) fn param_clap_arg_id(wire_name: &str) -> String {
-    // `is_reserved_flag_name` rather than `BUILTIN_FLAG_NAMES` alone, so the
-    // two config-dependent reservations (the user-agent suffix flag and
-    // `--profile`) mangle the *id* as well as the long name. Leaving the id
-    // un-mangled makes clap silently skip propagating the root's global into
-    // that leaf instead of erroring — the flag then means the spec parameter
-    // on that one command and the global everywhere else.
+    // Use the same reservations for the arg ID and long name. If the leaf
+    // keeps the global flag's ID, clap skips propagating the global to it.
     if flag_name_is_reserved(wire_name) {
         format!("{wire_name}-param")
     } else {
@@ -1489,7 +1488,7 @@ pub(crate) fn resolve_multipart_field_flag_name(wire_name: &str) -> Option<Strin
 /// customer-configured `userAgentSuffixFlag` name that would otherwise
 /// clash with the consumer suffix flag.
 pub(crate) fn flag_name_is_reserved(flag: &str) -> bool {
-    BUILTIN_FLAG_NAMES.contains(&flag)
+    is_builtin_flag(flag)
         || crate::user_agent::collides_with_suffix_flag(flag)
         || crate::profiles::collides_with_profile_flag(flag)
 }

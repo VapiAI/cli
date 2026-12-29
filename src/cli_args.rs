@@ -1,8 +1,9 @@
 //! CLI argument helpers shared across protocol modules.
 //!
-//! Pure functions that operate on raw `&[String]` args or `clap::ArgMatches`
+//! Helpers that operate on raw `&[String]` args or `clap::ArgMatches`
 //! and have no protocol-specific dependencies.
 
+use std::cell::Cell;
 use std::io::{IsTerminal, Read};
 
 use crate::error::CliError;
@@ -316,6 +317,29 @@ pub const SPEC_RAW_FLAG_HELP: &str =
 
 pub(crate) const ALPHA_FLAG: &str = "alpha";
 pub(crate) const ALPHA_FLAG_HELP: &str = "Include alpha API operations for this invocation";
+
+thread_local! {
+    static ALPHA_FLAG_RESERVED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) struct AlphaFlagReservation(bool);
+
+impl Drop for AlphaFlagReservation {
+    fn drop(&mut self) {
+        ALPHA_FLAG_RESERVED.set(self.0);
+    }
+}
+
+/// Scope the opt-in flag to one invocation. Argument registration, schema
+/// discovery and dispatch all look up reserved names on the invocation thread.
+pub(crate) fn reserve_alpha_flag(enabled: bool) -> AlphaFlagReservation {
+    AlphaFlagReservation(ALPHA_FLAG_RESERVED.replace(enabled))
+}
+
+pub(crate) fn collides_with_alpha_flag(flag: &str) -> bool {
+    flag == ALPHA_FLAG && ALPHA_FLAG_RESERVED.get()
+}
+
 pub(crate) fn spec_raw_flag_help(alpha_mode: bool) -> &'static str {
     if alpha_mode {
         "Print the bundled OpenAPI spec with alpha operations excluded by default. Use --alpha for the original source"
@@ -376,7 +400,7 @@ pub fn extract_subcommand_path(args: &[String]) -> Vec<String> {
     // Boolean (no-value) global flags. The token immediately after one of
     // these is NOT consumed as a value — it may be a subcommand name.
     const BOOL_FLAGS: &[&str] = &[
-        "--schema", "--spec", "--spec-raw", "--alpha", "--debug", "--version", "-V", "--help", "-h",
+        "--schema", "--spec", "--spec-raw", "--debug", "--version", "-V", "--help", "-h",
     ];
 
     let mut path = Vec::new();
@@ -387,7 +411,9 @@ pub fn extract_subcommand_path(args: &[String]) -> Vec<String> {
             path.push(arg.clone());
         } else if arg.contains('=') {
             // --flag=value: value is embedded, nothing extra to consume.
-        } else if !BOOL_FLAGS.contains(&arg.as_str()) {
+        } else if !BOOL_FLAGS.contains(&arg.as_str())
+            && !arg.strip_prefix("--").is_some_and(collides_with_alpha_flag)
+        {
             // Value-taking flag: skip the immediately following token if it
             // doesn't look like a flag itself (it's the flag's value).
             if iter.peek().map(|a| !a.starts_with('-')).unwrap_or(false) {

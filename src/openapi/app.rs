@@ -850,11 +850,8 @@ fn merge_sdk_variables(
 /// construction; the caller skips the offending entry and emits a
 /// `tracing::warn!` so the spec author can rename the variable.
 pub(crate) fn sdk_variable_collides_with_builtin(kebab: &str) -> bool {
-    // Delegates so the two *config-dependent* reservations are covered too:
-    // a rename via `userAgentSuffixFlag`, and `--profile` when profiles are
-    // enabled. Checking `BUILTIN_FLAG_NAMES` alone let a spec whose server
-    // variable happened to match either one register a duplicate long name,
-    // which makes clap reject the whole command tree at startup.
+    // Use the same reservations as operation parameters, including
+    // optional global flags and the configured User-Agent suffix.
     crate::openapi::commands::flag_name_is_reserved(kebab)
 }
 
@@ -917,7 +914,7 @@ fn global_parameter_arg_id(p: &crate::openapi::discovery::GlobalParameter) -> St
 /// Returns true when a global-parameter flag would collide with a
 /// built-in CLI flag.
 fn global_parameter_flag_collides_with_builtin(kebab: &str) -> bool {
-    crate::openapi::commands::BUILTIN_FLAG_NAMES.contains(&kebab)
+    crate::openapi::commands::is_builtin_flag(kebab)
 }
 
 /// Resolve a global parameter value from clap matches (CLI flag > env >
@@ -990,7 +987,7 @@ pub(crate) fn global_header_arg_id(h: &crate::openapi::discovery::GlobalHeader) 
 /// would panic in debug builds on collision; we skip the offending entry
 /// with a `tracing::warn!` so the spec still loads.
 fn global_header_flag_collides_with_builtin(kebab: &str) -> bool {
-    crate::openapi::commands::BUILTIN_FLAG_NAMES.contains(&kebab)
+    crate::openapi::commands::is_builtin_flag(kebab)
 }
 
 /// Returns true when some operation command in the tree rooted at `cli`
@@ -4375,7 +4372,7 @@ pub(crate) fn collect_multipart_parts(
         // Skip fields whose kebab name collides with a builtin flag — the
         // arg was never registered so any value would come from the builtin.
         let kebab = crate::text::to_kebab_flag(&field.wire_name);
-        if crate::openapi::commands::BUILTIN_FLAG_NAMES.contains(&kebab.as_str()) {
+        if crate::openapi::commands::is_builtin_flag(&kebab) {
             continue;
         }
 
