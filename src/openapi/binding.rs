@@ -588,6 +588,13 @@ impl Binding for OpenApiBinding {
         Ok(())
     }
 
+    fn hide_alpha_operations(&mut self) {
+        self.inner.hide_alpha = true;
+        // Preparation may have been triggered by inspecting a binding before
+        // handing it to the app. Rebuild from the selected surface.
+        *self.prepared.get_mut().unwrap() = None;
+    }
+
     fn spec_document(&self, raw: bool) -> Result<Option<String>, CliError> {
         self.inner.spec_yaml(raw)
     }

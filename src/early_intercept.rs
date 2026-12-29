@@ -8,7 +8,7 @@
 /// Long flag names (without the `--` prefix) that are boolean
 /// (`action(SetTrue)`) and therefore do NOT consume the next token.
 /// Kept in sync with the flags registered in `commands::build_cli`.
-pub(crate) const BOOLEAN_FLAGS: &[&str] = &[
+const BOOLEAN_FLAGS: &[&str] = &[
     "debug",
     "dry-run",
     "help",
@@ -20,6 +20,10 @@ pub(crate) const BOOLEAN_FLAGS: &[&str] = &[
     "q",
     "quiet",
 ];
+
+fn is_boolean_flag(name: &str) -> bool {
+    BOOLEAN_FLAGS.contains(&name) || crate::cli_args::collides_with_alpha_flag(name)
+}
 
 /// Returns `true` when `args` contains `target` as the first positional
 /// token (i.e. the subcommand position). Skips `--flag value` pairs so
@@ -40,7 +44,7 @@ pub(crate) fn first_positional_is(args: &[String], target: &str) -> bool {
             }
             // Strip leading dashes to get the bare name.
             let bare = arg.trim_start_matches('-');
-            if !BOOLEAN_FLAGS.contains(&bare) {
+            if !is_boolean_flag(bare) {
                 // Value-taking flag — next token is its argument.
                 skip_next = true;
             }
@@ -76,7 +80,7 @@ pub(crate) fn nth_positional(args: &[String], n: usize) -> Option<&str> {
             }
             // Strip leading dashes to get the bare name.
             let bare = arg.trim_start_matches('-');
-            if !BOOLEAN_FLAGS.contains(&bare) {
+            if !is_boolean_flag(bare) {
                 // Value-taking flag — next token is its argument.
                 skip_next = true;
             }

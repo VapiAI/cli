@@ -17,5 +17,7 @@ NOTICE
 .fern/replay.yml
 .gitattributes
 patches/
+tests/alpha_mode.rs
+src/openapi/alpha.rs
 # Retain Vapi attribution; Replay rejects this generated file's test certificate.
 src/http.rs

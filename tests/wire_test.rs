@@ -926,7 +926,8 @@ async fn run_case(id: &str) {
     }
 
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_vapi"));
-    cmd.args(&args);
+    // Wire tests exercise every operation in the generated spec.
+    cmd.arg("--alpha").args(&args);
     // Dummy credentials so auth-gated endpoints don't bail on a missing secret.
     for var in &manifest.auth_env_vars {
         cmd.env(&var.name, &var.value);

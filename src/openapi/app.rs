@@ -850,11 +850,8 @@ fn merge_sdk_variables(
 /// construction; the caller skips the offending entry and emits a
 /// `tracing::warn!` so the spec author can rename the variable.
 pub(crate) fn sdk_variable_collides_with_builtin(kebab: &str) -> bool {
-    // Delegates so the two *config-dependent* reservations are covered too:
-    // a rename via `userAgentSuffixFlag`, and `--profile` when profiles are
-    // enabled. Checking `BUILTIN_FLAG_NAMES` alone let a spec whose server
-    // variable happened to match either one register a duplicate long name,
-    // which makes clap reject the whole command tree at startup.
+    // Use the same reservations as operation parameters, including
+    // optional global flags and the configured User-Agent suffix.
     crate::openapi::commands::flag_name_is_reserved(kebab)
 }
 
@@ -917,7 +914,7 @@ fn global_parameter_arg_id(p: &crate::openapi::discovery::GlobalParameter) -> St
 /// Returns true when a global-parameter flag would collide with a
 /// built-in CLI flag.
 fn global_parameter_flag_collides_with_builtin(kebab: &str) -> bool {
-    crate::openapi::commands::BUILTIN_FLAG_NAMES.contains(&kebab)
+    crate::openapi::commands::is_builtin_flag(kebab)
 }
 
 /// Resolve a global parameter value from clap matches (CLI flag > env >
@@ -990,7 +987,7 @@ pub(crate) fn global_header_arg_id(h: &crate::openapi::discovery::GlobalHeader) 
 /// would panic in debug builds on collision; we skip the offending entry
 /// with a `tracing::warn!` so the spec still loads.
 fn global_header_flag_collides_with_builtin(kebab: &str) -> bool {
-    crate::openapi::commands::BUILTIN_FLAG_NAMES.contains(&kebab)
+    crate::openapi::commands::is_builtin_flag(kebab)
 }
 
 /// Returns true when some operation command in the tree rooted at `cli`
@@ -1467,6 +1464,21 @@ pub(crate) struct SpecEntry {
 }
 
 impl SpecEntry {
+    fn effective_yaml(&self) -> Result<String, CliError> {
+        crate::openapi::overlay::apply_overlays_to_spec(&self.yaml, &self.overlays)
+    }
+
+    fn merged_value(&self, yaml: &str) -> Result<serde_yaml::Value, CliError> {
+        let mut value = super::parser::parse_spec_value(yaml)
+            .map_err(|e| CliError::Discovery(format!("Failed to parse OpenAPI spec: {e}")))?;
+        for override_yaml in &self.overrides {
+            let patch = serde_yaml::from_str(override_yaml)
+                .map_err(|e| CliError::Discovery(format!("Failed to parse overrides YAML: {e}")))?;
+            value = crate::openapi::deep_merge_yaml(value, patch);
+        }
+        Ok(value)
+    }
+
     /// The spec's `info.description`, read without lowering the spec. Only
     /// JSON specs are read; see [`Self::listable_from_prefix`].
     fn info_description(&self) -> Option<String> {
@@ -1611,6 +1623,7 @@ pub struct CliApp {
     /// selection is a build-time decision baked into the generated SDK
     /// (`packages/cli/api-importers/openapi/openapi-ir-parser/src/openapi/v3/generateIr.ts:117-143`).
     pub(crate) audiences: Vec<String>,
+    pub(super) hide_alpha: bool,
     /// How operations become `<group> <method>` commands. See
     /// [`Self::command_naming`].
     command_naming: crate::openapi::CommandNaming,
@@ -1641,6 +1654,7 @@ impl CliApp {
             server_url_resolver: None,
             idempotency_header_envs: HashMap::new(),
             audiences: Vec::new(),
+            hide_alpha: false,
             builder_global_parameters: Vec::new(),
             command_naming: crate::openapi::CommandNaming::Default,
             list_responses: crate::openapi::ListResponses::Detect,
@@ -1990,7 +2004,7 @@ impl CliApp {
         let Some(focus) = crate::completions::completion_focus() else {
             return all();
         };
-        if !self.audiences.is_empty() {
+        if self.hide_alpha || !self.audiences.is_empty() {
             return all();
         }
         let Some(word) = focus.word.as_deref() else {
@@ -2032,7 +2046,7 @@ impl CliApp {
     /// Whether this build lists the top-level commands for a TAB completion,
     /// skipping the specs [`Self::completion_placeholders`] stands in for.
     fn listing_top_level_for_completion(&self) -> bool {
-        self.audiences.is_empty()
+        !self.hide_alpha && self.audiences.is_empty()
             && crate::completions::completion_focus().is_some_and(|f| f.word.is_none())
     }
 
@@ -2062,26 +2076,13 @@ impl CliApp {
                 }
                 continue;
             }
-            // 1. Apply overlays (RFC 7396 style) first.
-            let effective_yaml = crate::openapi::overlay::apply_overlays_to_spec(
-                &entry.yaml,
-                &entry.overlays,
-            )?;
-
-            // 2. Apply Fern-style overrides (deep-merge) on top.
-            let spec_doc = if entry.overrides.is_empty() {
+            let effective_yaml = entry.effective_yaml()?;
+            let spec_doc = if !self.hide_alpha && entry.overrides.is_empty() {
                 crate::openapi::load_openapi_spec_with_options(&effective_yaml, &self.name, self.spec_options())?
             } else {
-                let mut value: serde_yaml::Value = serde_yaml::from_str(&effective_yaml)
-                    .map_err(|e| CliError::Discovery(
-                        format!("Failed to parse OpenAPI spec: {e}"),
-                    ))?;
-                for ovr in &entry.overrides {
-                    let override_value: serde_yaml::Value = serde_yaml::from_str(ovr)
-                        .map_err(|e| CliError::Discovery(
-                            format!("Failed to parse overrides YAML: {e}"),
-                        ))?;
-                    value = crate::openapi::deep_merge_yaml(value, override_value);
+                let mut value = entry.merged_value(&effective_yaml)?;
+                if self.hide_alpha {
+                    super::alpha::hide_alpha(&mut value);
                 }
                 crate::openapi::load_openapi_spec_from_value_with_options(value, &self.name, self.spec_options())?
             };
@@ -2181,6 +2182,10 @@ impl CliApp {
     ///   (same pipeline as `build_doc`, but stops before parsing to
     ///   `RestDescription` to preserve full OpenAPI fidelity).
     ///
+    /// When alpha operations are hidden, both modes apply the availability
+    /// policy. Raw mode returns the effective projection if the source or
+    /// the effective spec requires filtering.
+    ///
     /// Multi-spec binaries emit a YAML stream (`---`-delimited).
     pub(crate) fn spec_yaml(&self, raw: bool) -> Result<Option<String>, crate::error::CliError> {
         if self.specs.is_empty() {
@@ -2190,42 +2195,46 @@ impl CliApp {
         let mut documents: Vec<String> = Vec::new();
 
         for entry in &self.specs {
-            if raw {
+            if raw && !self.hide_alpha {
                 documents.push(entry.yaml.clone());
-            } else {
-                // Reproduce the overlay + override merge from build_doc,
-                // stopping before parsing to RestDescription.
-                let effective = crate::openapi::overlay::apply_overlays_to_spec(
-                    &entry.yaml,
-                    &entry.overlays,
-                )?;
+                continue;
+            }
+            let effective = entry.effective_yaml()?;
+            if !self.hide_alpha && entry.overrides.is_empty() {
+                documents.push(effective);
+                continue;
+            }
 
-                if entry.overrides.is_empty() {
-                    documents.push(effective);
+            let mut value = entry.merged_value(&effective)?;
+            let filtered = self.hide_alpha && super::alpha::hide_alpha(&mut value);
+            if raw && !filtered {
+                // Raw bytes are safe only if neither the source nor the
+                // effective spec needs alpha filtering.
+                let source_safe = if entry.overlays.is_empty() && entry.overrides.is_empty() {
+                    true
                 } else {
-                    let mut value: serde_yaml::Value =
-                        serde_yaml::from_str(&effective).map_err(|e| {
-                            crate::error::CliError::Discovery(format!(
-                                "Failed to parse OpenAPI spec: {e}"
-                            ))
-                        })?;
-                    for ovr in &entry.overrides {
-                        let override_value: serde_yaml::Value =
-                            serde_yaml::from_str(ovr).map_err(|e| {
-                                crate::error::CliError::Discovery(format!(
-                                    "Failed to parse overrides YAML: {e}"
-                                ))
-                            })?;
-                        value = crate::openapi::deep_merge_yaml(value, override_value);
-                    }
-                    let merged = serde_yaml::to_string(&value).map_err(|e| {
-                        crate::error::CliError::Discovery(format!(
-                            "Failed to serialize merged spec: {e}"
-                        ))
+                    let mut source = super::parser::parse_spec_value(&entry.yaml).map_err(|e| {
+                        CliError::Discovery(format!("Failed to parse OpenAPI spec: {e}"))
                     })?;
-                    documents.push(merged);
+                    !super::alpha::hide_alpha(&mut source)
+                };
+                if source_safe {
+                    documents.push(entry.yaml.clone());
+                    continue;
                 }
             }
+            if !filtered && entry.overrides.is_empty() {
+                documents.push(effective);
+                continue;
+            }
+
+            let document = if filtered && effective.trim_start().starts_with('{') {
+                serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+            } else {
+                serde_yaml::to_string(&value).map_err(|e| e.to_string())
+            }
+            .map_err(|e| CliError::Discovery(format!("Failed to serialize OpenAPI spec: {e}")))?;
+            documents.push(document);
         }
 
         // Join as a YAML stream with document separators.
@@ -4360,15 +4369,11 @@ pub(crate) fn collect_multipart_parts(
 
     let mut parts = Vec::new();
     for field in &method.multipart_fields {
-        // Skip fields whose kebab name collides with a builtin flag — the
-        // arg was never registered so any value would come from the builtin.
         let kebab = crate::text::to_kebab_flag(&field.wire_name);
-        if crate::openapi::commands::BUILTIN_FLAG_NAMES.contains(&kebab.as_str()) {
-            continue;
-        }
-
         let values: Vec<String> = match params.remove(&field.wire_name) {
             Some(from_params) => multipart_values_from_params(&from_params, field.repeated),
+            // Reserved fields accept explicit --params but have no dedicated clap flag.
+            None if crate::openapi::commands::is_builtin_flag(&kebab) => continue,
             None if field.repeated => matches
                 .try_get_many::<String>(&field.wire_name)
                 .ok()

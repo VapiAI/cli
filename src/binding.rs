@@ -51,6 +51,9 @@ pub trait Binding: Send + Sync {
     /// are CLI-level concerns that derive from this name.
     fn set_cli_name(&mut self, name: &str);
 
+    /// Select the default surface for bindings that support alpha operations.
+    fn hide_alpha_operations(&mut self) {}
+
     /// Build the `clap::Command` subtree contributed by this binding.
     /// The root `CliApp` merges all binding trees into one CLI.
     fn build_command(&self) -> Result<clap::Command, CliError>;
@@ -82,7 +85,8 @@ pub trait Binding: Send + Sync {
     /// - `raw == false` → the **effective** spec: source with overlays +
     ///   overrides merged (what the CLI actually serves at runtime).
     /// - `raw == true` → the **source** spec: byte-exact embedded YAML,
-    ///   before any overlay/override processing.
+    ///   before any overlay/override processing, when allowed by the
+    ///   invocation's visibility policy.
     ///
     /// Returns `Ok(None)` for bindings that do not embed a spec (e.g.
     /// GraphQL). Multi-spec bindings concatenate entries as a YAML
