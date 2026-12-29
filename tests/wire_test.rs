@@ -295,6 +295,8 @@ struct CommandInfo {
     /// the CLI *also* flattened into per-field flags is still driven here — the
     /// `--json` flag is registered alongside the per-field flags.
     body_is_json_encoded: bool,
+    /// Wire name of a required Origin header in the bundled OpenAPI.
+    required_origin: Option<String>,
     /// Streaming/SSE response — stdout is chunked, so a byte-exact comparison
     /// against the mock's single payload doesn't hold.
     is_streaming: bool,
@@ -311,7 +313,36 @@ fn make_command(chain: Vec<String>, method: &fern_cli_sdk::openapi::discovery::R
         binary_flag: method.binary_request_body.as_ref().map(|b| b.flag_name.clone()),
         is_multipart: !method.multipart_fields.is_empty(),
         body_is_json_encoded: matches!(method.body_encoding, BodyEncoding::Json),
+        required_origin: method.parameters.iter().find_map(|(name, parameter)| {
+            (name.eq_ignore_ascii_case("origin")
+                && parameter.required
+                && parameter.location.as_deref() == Some("header"))
+            .then(|| name.clone())
+        }),
         is_streaming: method.streaming.is_some(),
+    }
+}
+
+#[test]
+fn wire_origin_follows_the_bundled_header_contract() {
+    use fern_cli_sdk::openapi::discovery::{MethodParameter, RestMethod};
+
+    for (location, required, expected) in [
+        ("header", true, Some("Origin")),
+        ("header", false, None),
+        ("query", true, None),
+    ] {
+        let mut method = RestMethod::default();
+        method.parameters.insert(
+            "Origin".into(),
+            MethodParameter {
+                location: Some(location.into()),
+                required,
+                ..Default::default()
+            },
+        );
+        let command = make_command(Vec::new(), &method);
+        assert_eq!(command.required_origin.as_deref(), expected);
     }
 }
 
@@ -647,7 +678,18 @@ async fn run_case(id: &str) {
         return;
     }
 
-    let expected_path = substitute_path(&case.path, &case.params);
+    // Fern's IR omits the browser-managed Origin header. The CLI still
+    // exposes it when the bundled OpenAPI requires it.
+    let mut request_params = case.params.clone();
+    let expected_origin = command.required_origin.as_ref().map(|name| {
+        request_params
+            .entry(name.clone())
+            .or_insert_with(|| serde_json::json!("https://example.com"))
+            .as_str()
+            .expect("Origin fixture must be a string")
+            .to_owned()
+    });
+    let expected_path = substitute_path(&case.path, &request_params);
 
     // A per-case scratch dir for any fixture file(s) the request needs.
     // Distinct from the login-keyring HOME dir, and removed at the end.
@@ -840,6 +882,9 @@ async fn run_case(id: &str) {
     for q in &case.query_matchers {
         mock = mock.and(match_query_param(q.name.as_str(), q.value.as_str()));
     }
+    if let Some(origin) = expected_origin {
+        mock = mock.and(match_header("origin", origin.as_str()));
+    }
     for h in &case.header_matchers {
         if let Some(equal_to) = &h.equal_to {
             mock = mock.and(match_header(h.name.as_str(), equal_to.as_str()));
@@ -900,17 +945,16 @@ async fn run_case(id: &str) {
         args.push(format!("--{}", fern_cli_sdk::to_kebab_flag(&flag.name)));
         args.push(flag.value.clone());
     }
-    if !case.params.is_empty() {
+    if !request_params.is_empty() {
         // The CLI reads path params off the baked spec by their wire name, which
         // can differ from the manifest's (IR-renamed) name — remap those keys so
         // a renamed path param isn't reported as a missing required parameter.
         let wire_names = path_param_wire_names(&case.path, &command.path);
-        let cli_params: serde_json::Map<String, serde_json::Value> = case
-            .params
-            .iter()
+        let cli_params: serde_json::Map<String, serde_json::Value> = request_params
+            .into_iter()
             .map(|(key, value)| {
-                let cli_key = wire_names.get(key).cloned().unwrap_or_else(|| key.clone());
-                (cli_key, value.clone())
+                let cli_key = wire_names.get(&key).cloned().unwrap_or(key);
+                (cli_key, value)
             })
             .collect();
         args.push("--params".to_string());
