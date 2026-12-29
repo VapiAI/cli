@@ -314,6 +314,22 @@ pub const SPEC_FLAG_HELP: &str =
 pub const SPEC_RAW_FLAG_HELP: &str =
     "Print the original OpenAPI spec file(s) bundled in this CLI, unmodified, to stdout";
 
+pub(crate) const ALPHA_FLAG: &str = "alpha";
+pub(crate) const ALPHA_FLAG_HELP: &str = "Include alpha API operations for this invocation";
+pub(crate) fn spec_raw_flag_help(alpha_mode: bool) -> &'static str {
+    if alpha_mode {
+        "Print the bundled OpenAPI spec with alpha operations excluded by default. Use --alpha for the original source"
+    } else {
+        SPEC_RAW_FLAG_HELP
+    }
+}
+
+/// Read an invocation flag before constructing its command tree. A token
+/// after the option terminator is positional data.
+pub(crate) fn wants_alpha(args: &[std::ffi::OsString]) -> bool {
+    args.iter().skip(1).take_while(|arg| *arg != "--").any(|arg| arg == "--alpha")
+}
+
 /// `--no-extract` help text, shared by `--help` and `--schema`.
 pub const NO_EXTRACT_FLAG_HELP: &str =
     "Print the full response body instead of only the part this command returns by default";
@@ -359,7 +375,9 @@ pub fn wants_spec_raw(args: &[String]) -> bool {
 pub fn extract_subcommand_path(args: &[String]) -> Vec<String> {
     // Boolean (no-value) global flags. The token immediately after one of
     // these is NOT consumed as a value — it may be a subcommand name.
-    const BOOL_FLAGS: &[&str] = &["--schema", "--spec", "--spec-raw", "--debug", "--version", "-V", "--help", "-h"];
+    const BOOL_FLAGS: &[&str] = &[
+        "--schema", "--spec", "--spec-raw", "--alpha", "--debug", "--version", "-V", "--help", "-h",
+    ];
 
     let mut path = Vec::new();
     let mut iter = args.iter().skip(1).peekable(); // skip binary name

@@ -106,6 +106,7 @@ fn picker_name(cmd: &Command, name: &str) -> String {
 
 /// Names of built-in flags that must not be duplicated by parameter-derived flags.
 pub(crate) const BUILTIN_FLAG_NAMES: &[&str] = &[
+    crate::cli_args::ALPHA_FLAG,
     "params",
     "output",
     "json",

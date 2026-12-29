@@ -910,6 +910,15 @@ pub(crate) fn completion_focus_word(shell: &str, args: &[OsString]) -> Option<Op
     }
 }
 
+/// Completed words of the command line passed by the shell, before the cursor.
+pub(crate) fn completed_words<'a>(shell: &str, args: &'a [OsString]) -> &'a [OsString] {
+    let Some(separator) = args.iter().position(|a| a == "--") else {
+        return &[];
+    };
+    let words = &args[separator + 1..];
+    &words[..completion_index(shell, words).min(words.len())]
+}
+
 /// Position of the word being completed, using the same convention as the
 /// `clap_complete` shell adapters (bash/zsh pass it, the others complete the
 /// last word). May equal `words.len()` when the cursor sits on a new word.

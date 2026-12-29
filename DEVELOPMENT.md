@@ -115,3 +115,13 @@ Endpoint names are maintained in
 for all generated server SDKs and this CLI. Review SDK version compatibility
 when changing these names, then regenerate the affected SDKs and the central
 `cli-sdk` group. Do not add CLI-only naming patches here.
+
+The CLI bundle uses the public OpenAPI document and preserves the operation's
+`x-fern-availability` extension. The CLI selects the default view from that
+bundle. `--alpha` includes operations marked `alpha` for one invocation.
+The same flag applies to execution and discovery, including `--schema`,
+`--spec`, and `--spec-raw`. Any access requirements on the API still apply.
+
+Fern Replay carries the alpha runtime integration and the wire-test runner's
+`--alpha` flag. The filter and its fixture tests are repository-owned through
+`.fernignore`. Verify those tests after regenerating with the public spec.

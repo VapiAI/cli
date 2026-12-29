@@ -2949,7 +2949,7 @@ pub fn load_openapi_spec_with_options(
 /// generated CLIs) go through serde_json, which is several times faster than
 /// the YAML parser and dominates startup on CLIs with many embedded specs.
 /// Anything serde_json rejects falls back to the YAML parser unchanged.
-fn parse_spec_value(text: &str) -> Result<serde_yaml::Value, serde_yaml::Error> {
+pub(super) fn parse_spec_value(text: &str) -> Result<serde_yaml::Value, serde_yaml::Error> {
     if text.trim_start().starts_with('{') {
         if let Ok(value) = serde_json::from_str::<serde_yaml::Value>(text) {
             return Ok(value);

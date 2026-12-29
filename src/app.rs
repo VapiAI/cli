@@ -139,6 +139,9 @@ pub struct CliApp {
     /// Adding a top-level subcommand to every existing generated CLI is a
     /// surface change, so it ships opt-in (see `ProfilesConfig`).
     profiles: Option<crate::profiles::ProfilesConfig>,
+    /// Whether this invocation includes alpha operations. None means the
+    /// binary has not enabled the alpha flag.
+    alpha: Option<bool>,
     banner: Option<Banner>,
     #[cfg(test)]
     banner_mode_override: Option<BannerMode>,
@@ -161,6 +164,7 @@ impl CliApp {
             server_url_resolver: None,
             error_docs_base_url: None,
             profiles: None,
+            alpha: None,
             banner: None,
             #[cfg(test)]
             banner_mode_override: None,
@@ -258,6 +262,23 @@ impl CliApp {
         binding.set_cli_name(&self.name);
         self.bindings.push(Box::new(binding));
         self
+    }
+
+    /// Hide alpha OpenAPI operations unless the user passes `--alpha`.
+    pub fn alpha_mode(mut self) -> Self {
+        self.alpha = Some(false);
+        self
+    }
+
+    fn alpha_hint(&self) -> String {
+        if self.alpha == Some(false) {
+            format!(
+                "\nUse `{} --alpha --help` to discover commands that require --alpha.",
+                self.name,
+            )
+        } else {
+            String::new()
+        }
     }
 
     // ── Auth registration ────────────────────────────────────────────
@@ -802,6 +823,20 @@ impl CliApp {
     /// where the keyring account and the OAuth token-cache key are derived
     /// from it.
     fn prepare(&mut self, args: &[std::ffi::OsString]) -> Option<CliError> {
+        if let Some(alpha) = &mut self.alpha {
+            let shell = crate::completions::dynamic_completion_shell(&self.name);
+            let invocation = match &shell {
+                Some(shell) => crate::completions::completed_words(shell, args),
+                None => args,
+            };
+            *alpha = crate::cli_args::wants_alpha(invocation);
+            if !*alpha {
+                for binding in &mut self.bindings {
+                    binding.hide_alpha_operations();
+                }
+            }
+        }
+
         let error = self.resolve_and_install_profile(args).err();
         self.propagate_root_auth();
         self.propagate_root_global_parameters();
@@ -1270,7 +1305,11 @@ impl CliApp {
                 let mut wrapped = serde_json::Map::new();
                 wrapped.insert(
                     "globalFlags".into(),
-                    serde_json::Value::Array(global_flags(&self.name, self.profiles.as_ref())),
+                    serde_json::Value::Array(global_flags(
+                        &self.name,
+                        self.profiles.as_ref(),
+                        self.alpha.is_some(),
+                    )),
                 );
                 // Framework-owned commands (`auth`, `profiles`, `completion`,
                 // `man`). Listed separately from `operations` because they are
@@ -1369,8 +1408,9 @@ impl CliApp {
                     )));
                 }
                 return Err(CliError::Discovery(format!(
-                    "--schema: no binding contains path `{}`",
-                    path.join(" ")
+                    "--schema: no binding contains path `{}`{}",
+                    path.join(" "),
+                    self.alpha_hint(),
                 )));
             }
         }
@@ -1498,10 +1538,20 @@ impl CliApp {
             .arg(
                 clap::Arg::new("spec-raw")
                     .long("spec-raw")
-                    .help(crate::cli_args::SPEC_RAW_FLAG_HELP)
+                    .help(crate::cli_args::spec_raw_flag_help(self.alpha.is_some()))
                     .action(clap::ArgAction::SetTrue)
                     .global(true),
             );
+
+        if self.alpha.is_some() {
+            cli = cli.arg(
+                clap::Arg::new(crate::cli_args::ALPHA_FLAG)
+                    .long(crate::cli_args::ALPHA_FLAG)
+                    .help(crate::cli_args::ALPHA_FLAG_HELP)
+                    .action(clap::ArgAction::SetTrue)
+                    .global(true),
+            );
+        }
 
         // `--profile` / `-p`. Registered for discoverability and so clap
         // accepts it on every subcommand; the value itself is read pre-clap
@@ -1865,6 +1915,9 @@ impl CliApp {
                 }
                 let _ = out.flush();
                 return Ok(PipelineOutcome::HelpShown);
+            }
+            Err(e) if e.kind() == clap::error::ErrorKind::InvalidSubcommand => {
+                return Err(CliError::Validation(format!("{e}{}", self.alpha_hint())));
             }
             Err(e) => return Err(CliError::Validation(e.to_string())),
         };
@@ -2294,6 +2347,7 @@ fn graft_builtin_command(cli: clap::Command, builtin: clap::Command) -> clap::Co
 /// `user-agent-suffix` is the arg's id, which is stable even when the long
 /// name is renamed via `userAgentSuffixFlag`.
 const ROOT_OWNED_ARG_IDS: &[&str] = &[
+    crate::cli_args::ALPHA_FLAG,
     "format",
     "human",
     "base-url",
@@ -2747,6 +2801,7 @@ fn deduplicate_after_help(sections: &[String]) -> String {
 fn global_flags(
     cli_name: &str,
     profiles: Option<&crate::profiles::ProfilesConfig>,
+    alpha_mode: bool,
 ) -> Vec<serde_json::Value> {
     let mut flags = vec![
         serde_json::json!({
@@ -2798,7 +2853,7 @@ fn global_flags(
         }),
         serde_json::json!({
             "flag": "--spec-raw",
-            "description": crate::cli_args::SPEC_RAW_FLAG_HELP,
+            "description": crate::cli_args::spec_raw_flag_help(alpha_mode),
         }),
         // Registered on every operation command, so genuinely global from an
         // agent's point of view even though they are not clap `global(true)`
@@ -2821,6 +2876,12 @@ fn global_flags(
             "description": "Print help for this scope (human-readable counterpart to --schema)",
         }),
     ];
+    if alpha_mode {
+        flags.push(serde_json::json!({
+            "flag": "--alpha",
+            "description": crate::cli_args::ALPHA_FLAG_HELP,
+        }));
+    }
     // Only advertised when the generator opted into profiles — an agent must
     // not be told about a flag this binary will reject.
     if let Some(config) = profiles {

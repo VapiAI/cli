@@ -9,6 +9,7 @@
 /// (`action(SetTrue)`) and therefore do NOT consume the next token.
 /// Kept in sync with the flags registered in `commands::build_cli`.
 pub(crate) const BOOLEAN_FLAGS: &[&str] = &[
+    crate::cli_args::ALPHA_FLAG,
     "debug",
     "dry-run",
     "help",

@@ -1,3 +1,4 @@
+mod alpha;
 mod app;
 mod binding;
 pub mod commands;
